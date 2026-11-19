@@ -1,9 +1,10 @@
 # F/A-18C Hornet qualification
 
 The user selected the F/A-18C as the first DCS aircraft. DCS is on a separate
-simulator PC and is not currently installed on this development host. Local
-installation was recommended for repeatable cockpit/export testing; no install,
-trial activation or simulator configuration change has been performed.
+simulator PC. The user chose to keep DCS off this development host to preserve
+disk space. Development uses local fixtures and remote simulator-PC captures;
+no local installation or trial activation is required. Use the
+[portable simulator-PC test package](DCS-REMOTE-TEST.md) for live checks.
 
 ## Current read-only bindings
 

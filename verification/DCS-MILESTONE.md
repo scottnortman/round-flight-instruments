@@ -60,3 +60,21 @@ Fresh follow-up checks:
   29.92 inHg and -0.25 slip; pressure altitude/turn stayed missing.
 - Live DCS, real cockpit drum transitions, failures and board comparison remain
   unperformed. `docs/DCS-FA18C-QUALIFICATION.md` contains the mapping and checklist.
+
+## Simulator-PC portable qualification tooling
+
+The user chose to keep DCS off the development PC to preserve disk space.
+Live checks therefore use the existing simulator PC; development continues with
+local fixtures and returned raw exports. No local simulator download/install.
+
+Added a DCS-only static-CRT portable package builder, console launchers,
+bounded raw-capture helper and backup-preserving export installer. No SDK,
+SimConnect, Python or Rust is needed on the simulator PC. These helpers do not
+alter the installed MSFS app or its enrollment; the board launcher reads the
+existing device.json. All DCS writes remain disabled.
+
+Seven real PowerShell helper tests passed in isolated temporary Saved Games
+directories and on loopback UDP: original-byte/backup preservation, idempotent
+install, existing loader recognition, empty Scripts installation, unsupported
+encoding rejection, bounded raw capture, previous-evidence protection and
+explicit no-data failure. Log: `artifacts/dcs-remote-helper-tests.log`.

@@ -8,6 +8,8 @@ native connector path, not a claim of live DCS qualification or a new installer.
 
 The selected first qualification aircraft is **F/A-18C Hornet**, confirmed by
 the user. See [Hornet mappings and test plan](DCS-FA18C-QUALIFICATION.md).
+The simulator stays on the flight PC; use the [portable test package](DCS-REMOTE-TEST.md).
+No DCS install or large simulator download is required on this development host.
 
 The read-only Export.lua adapter sends local UDP telemetry into the existing
 SimulatorProvider and T2 board session. It currently transports native pitch,
@@ -53,7 +55,12 @@ respected; absent exports produce missing data rather than a demo fallback.
 
 ## Run the development connector
 
-Build on the simulator PC:
+For simulator-PC testing, use the prebuilt portable ZIP described in
+[DCS-REMOTE-TEST.md](DCS-REMOTE-TEST.md). Build it on the development PC with
+`scripts/Build-DcsTest.ps1`; the simulator PC needs no toolchain or SimConnect.
+The source commands below are for development only.
+
+Build on a development PC:
 
 ```powershell
 cargo build -p instrument-connector -p desktop-cli --locked
@@ -114,7 +121,7 @@ real UDP datagrams through the connector and desktop T2 receiver.
 
 ## Qualification still required
 
-- Qualify the selected F/A-18C on the simulator PC or a local development install.
+- Qualify the selected F/A-18C on the simulator PC using the portable package.
 - Verify standby altitude/QNH/slip bindings, drum rollover and endpoints; identify
   the turn-rate scale. Independently qualified live support is still pending.
 - Compare pitch/bank signs, magnetic heading, KIAS versus cockpit units, VSI,
