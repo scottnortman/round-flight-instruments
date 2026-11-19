@@ -81,6 +81,17 @@ class DcsTools(unittest.TestCase):
             self.assertEqual(export.read_bytes(), original)
             self.assertFalse((saved/'Scripts/Export.lua.tmp').exists())
 
+    def test_installer_recognizes_utf8_bom_before_the_first_loader(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = Path(tmp)/'DCS'
+            (saved/'Scripts').mkdir(parents=True)
+            export = saved/'Scripts/Export.lua'
+            original = b'\xef\xbb\xbfdofile(lfs.writedir() .. "Scripts/RoundInstrumentsExport.lua")\r\n'
+            export.write_bytes(original)
+            result = self.install(saved)
+            self.assertEqual(result.returncode, 0, result.stdout+result.stderr)
+            self.assertEqual(export.read_bytes(), original)
+
     def capture(self, path, send=True, max_bytes=8192):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserve:
             reserve.bind(('127.0.0.1', 0))

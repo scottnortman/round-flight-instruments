@@ -21,7 +21,7 @@ if ($rfiOriginal.Length -ge 2 -and (($rfiOriginal[0] -eq 255 -and $rfiOriginal[1
     throw 'UTF-16 Export.lua is unsupported; inspect its encoding before installation.'
 }
 $rfiText=[Text.Encoding]::UTF8.GetString($rfiOriginal)
-$rfiLoaderPattern='(?m)^[ \t]*dofile[ \t]*\([ \t]*lfs\.writedir\(\)[ \t]*\.\.[ \t]*["'']Scripts[/\\]RoundInstrumentsExport\.lua["''][ \t]*\)'
+$rfiLoaderPattern='(?m)^[ \t\uFEFF]*dofile[ \t]*\([ \t]*lfs\.writedir\(\)[ \t]*\.\.[ \t]*["'']Scripts[/\\]RoundInstrumentsExport\.lua["''][ \t]*\)'
 $rfiHasLoader=[regex]::IsMatch($rfiText,$rfiLoaderPattern)
 $rfiBlock="`r`n-- BEGIN Round Flight Instruments DCS export`r`ndofile(lfs.writedir() .. `"Scripts/RoundInstrumentsExport.lua`")`r`n-- END Round Flight Instruments DCS export`r`n"
 $rfiBackup=Join-Path (Join-Path $rfiScripts 'RoundInstruments-backups') ((Get-Date -Format 'yyyyMMdd-HHmmss-fff')+'-'+[guid]::NewGuid().ToString('N'))

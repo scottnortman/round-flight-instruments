@@ -73,8 +73,8 @@ SimConnect, Python or Rust is needed on the simulator PC. These helpers do not
 alter the installed MSFS app or its enrollment; the board launcher reads the
 existing device.json. All DCS writes remain disabled.
 
-Seven real PowerShell helper tests passed in isolated temporary Saved Games
+Eight real PowerShell helper tests passed in isolated temporary Saved Games
 directories and on loopback UDP: original-byte/backup preservation, idempotent
 install, existing loader recognition, empty Scripts installation, unsupported
-encoding rejection, bounded raw capture, previous-evidence protection and
+encoding rejection, UTF-8 BOM recognition, bounded raw capture, previous-evidence protection and
 explicit no-data failure. Log: `artifacts/dcs-remote-helper-tests.log`.
