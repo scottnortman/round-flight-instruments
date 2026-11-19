@@ -36,8 +36,9 @@ Aircraft switches reconnect automatically; no restart or flag change is needed.
 --writeback optionally enables gauge-to-MSFS edits and persists across switches.
 Ctrl+C sends Disconnected and releases the port.
 --switch-demo runs three synthetic sessions to test recovery without MSFS.
-DCS is an experimental read-only Export.lua provider. Use --sixpack; aircraft
-altimeter/QNH/turn bindings and tray selection are not yet implemented.
+DCS is an experimental read-only Export.lua provider. Use --sixpack.
+Standby altitude/QNH/slip bindings are experimental for the stock F/A-18C;
+turn/pressure-altitude bindings and tray selection are not yet implemented.
 "#;
 fn main() {
     #[cfg(all(windows, feature = "msfs"))]

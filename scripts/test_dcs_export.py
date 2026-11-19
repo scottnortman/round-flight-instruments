@@ -110,6 +110,50 @@ function LoGetVerticalVelocity() return 5.08 end
         self.vm.execute('function LoGetADIPitchBankYaw() return 0/0, -0.2, 0 end')
         self.assertEqual(self.frame()[7], '-')
 
+    def hornet(self):
+        self.vm.execute('''
+name='FA-18C_hornet'
+panel_reads=0
+panel_args={[220]=0.1, [219]=0.2, [218]=0.345, [223]=0.6, [222]=0.9, [221]=0.2, [207]=-0.25}
+function GetDevice(id)
+    assert(id==0) -- never acquire a cockpit actuator/device
+    return {get_argument_value=function(self, argument)
+        panel_reads=panel_reads+1
+        return panel_args[argument]
+    end}
+end
+''')
+
+    def test_hornet_exports_raw_standby_drums_only_for_exact_aircraft(self):
+        self.hornet()
+        fields = self.frame()
+        self.assertEqual(len(fields), 19)
+        self.assertEqual(fields[0], 'RFI_DCS2')
+        self.assertEqual(bytes.fromhex(fields[5]).decode(), 'FA-18C_hornet')
+        self.assertEqual([float(v) for v in fields[12:]], [.1, .2, .345, .6, .9, .2, -.25])
+        self.assertEqual(self.vm.globals().panel_reads, 7)
+        self.vm.execute("name='FA-18E'")
+        self.assertEqual(self.frame()[0], 'RFI_DCS1')
+        self.assertEqual(self.vm.globals().panel_reads, 7)
+
+    def test_hornet_pause_stop_and_missing_panel_clear_cockpit_values(self):
+        self.hornet()
+        self.frame()
+        self.assertEqual(self.frame(advance=False)[7:], ['-'] * 12)
+        self.assertEqual(self.vm.globals().panel_reads, 7)
+        self.vm.execute('function GetDevice(id) error("panel unavailable") end')
+        self.assertEqual(self.frame()[12:], ['-'] * 7)
+        self.vm.globals().LuaExportStop()
+        messages = self.vm.globals().messages
+        self.assertEqual(messages[len(messages)].split()[7:], ['-'] * 12)
+
+    def test_hornet_ownship_restrictions_do_not_read_the_panel(self):
+        self.hornet()
+        self.vm.execute('permitted=false')
+        fields = self.frame()
+        self.assertEqual(fields[6], 'loading')
+        self.assertEqual(self.vm.globals().panel_reads, 0)
+
 
 if __name__ == '__main__':
     unittest.main()

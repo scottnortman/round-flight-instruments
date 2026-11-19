@@ -15,7 +15,7 @@ SUFFIX = '.exe' if os.name == 'nt' else ''
 
 
 class DcsConnector(unittest.TestCase):
-    def run_stream(self, stale=False):
+    def run_stream(self, stale=False, hornet=False):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserve:
             reserve.bind(('127.0.0.1', 0))
             port = reserve.getsockname()[1]
@@ -28,6 +28,8 @@ class DcsConnector(unittest.TestCase):
                     seq += 1
                     wall = int(time.time()*1000) - (2000 if stale else 0)
                     packet = f'RFI_DCS1 1234 {seq} {wall} {seq*20} 54462d353144 running 0.1 -0.2 51.444444444 -0.1 5.08'
+                    if hornet:
+                        packet = f'RFI_DCS2 1234 {seq} {wall} {seq*20} 46412d3138435f686f726e6574 running 0.1 -0.2 51.444444444 -0.1 5.08 0.1 0.2 0.345 0.6 0.9 0.2 -0.25'
                     udp.sendto(packet.encode(), ('127.0.0.1', port))
                     stop.wait(.02)
 
@@ -77,6 +79,21 @@ class DcsConnector(unittest.TestCase):
             capture_output=True, text=True, timeout=5)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('writeback requires MSFS', result.stderr)
+
+    def test_hornet_standby_altitude_qnh_and_slip_reach_the_t2_receiver(self):
+        _, records = self.run_stream(hornet=True)
+        frames = [r['frame'].split() for r in records if 'frame' in r]
+        running = [f for f in frames if f[4] == 'running']
+        self.assertGreater(len(running), 10)
+        for frame in running:
+            fields = {int(v.split(':')[0]): v.split(':')[3] for v in frame[5:-1]}
+            self.assertEqual(float(fields[1]), 12345.)
+            self.assertAlmostEqual(float(fields[3]), 29.92, places=3)
+            self.assertEqual(float(fields[10]), -.25)
+            self.assertEqual(fields.get(2, '-'), '-')
+            self.assertEqual(fields.get(9, '-'), '-')
+        self.assertEqual(frames[-1][4], 'disconnected')
+        self.assertFalse(any('control_request' in r for r in records))
 
 
 if __name__ == '__main__':

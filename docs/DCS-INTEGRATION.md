@@ -6,17 +6,23 @@ native connector path, not a claim of live DCS qualification or a new installer.
 
 ## Initial scope
 
+The selected first qualification aircraft is **F/A-18C Hornet**, confirmed by
+the user. See [Hornet mappings and test plan](DCS-FA18C-QUALIFICATION.md).
+
 The read-only Export.lua adapter sends local UDP telemetry into the existing
 SimulatorProvider and T2 board session. It currently transports native pitch,
 bank, indicated airspeed, magnetic heading and vertical velocity. Rust converts
 radians to degrees, m/s to knots and m/s to ft/min, and validates each snapshot.
 
-Indicated altitude, pressure altitude, cockpit QNH, turn rate and slip remain
-**missing** until the first aircraft's bindings are implemented and qualified.
+For the exact stock `FA-18C_hornet`, experimental read-only bindings now decode
+the AAU-52 standby indicated altitude and QNH drums, plus SAI slip position.
+They target the standby instruments, not the HUD altitude source. Pressure
+altitude and turn rate remain **missing**. Other aircraft retain only the five
+generic measurements until their bindings are implemented and qualified.
 Geometric sea-level altitude and atmospheric pressure are not substitutes for
 the cockpit altimeter and its pressure setting. Airspeed, Attitude, Heading
-and VSI can receive data; Altimeter/Combined altitude/Turn should show missing
-fields. Aircraft-specific instrument failures and calibration/sign comparisons
+and VSI can receive data; the Hornet's Altimeter/Combined also receive standby
+altitude/QNH. Turn rate remains missing. Aircraft-specific instrument failures and calibration/sign comparisons
 still need live testing. DCS cockpit bank/pitch sign compatibility is unqualified.
 
 The native tray still selects MSFS. DCS uses the developer connector command
@@ -73,7 +79,9 @@ the device. No network firewall opening is required for this loopback-only path.
 
 The bounded ASCII packet contains protocol version, source epoch, sequence,
 wall-clock send milliseconds, model milliseconds, hex-encoded aircraft name,
-lifecycle, then five native SI values (or `-` for unavailable). Maximum 512 bytes;
+lifecycle, then five native SI values (or `-` for unavailable). Hornet-only
+`RFI_DCS2` adds seven raw cockpit positions, decoded and range-checked by the
+host; generic `RFI_DCS1` remains supported. Maximum 512 bytes;
 32 datagrams maximum are inspected per poll. The receiver accepts loopback only.
 It rejects malformed, nonfinite, out-of-range, duplicate, reordered, oversized,
 over-100-ms-old or over-25-ms-future snapshots. Sender and receiver use the same
@@ -106,8 +114,9 @@ real UDP datagrams through the connector and desktop T2 receiver.
 
 ## Qualification still required
 
-- Choose the first aircraft (TF-51D/P-51D was proposed; answer may change it).
-- Identify and verify cockpit indicated altitude, QNH, turn and slip outputs.
+- Qualify the selected F/A-18C on the simulator PC or a local development install.
+- Verify standby altitude/QNH/slip bindings, drum rollover and endpoints; identify
+  the turn-rate scale. Independently qualified live support is still pending.
 - Compare pitch/bank signs, magnetic heading, KIAS versus cockpit units, VSI,
   pause, mission stop, aircraft changes, restricted export and source loss.
 - Add aircraft-scoped pressure control with command expiry/readback only when

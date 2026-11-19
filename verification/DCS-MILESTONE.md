@@ -38,3 +38,25 @@ until aircraft-specific bindings are verified. No DCS writeback, live profile
 activation, tray simulator selector or packaged DCS installer is included.
 
 See `docs/DCS-INTEGRATION.md` for install/run instructions and remaining work.
+
+## F/A-18C selection and standby readback follow-up
+
+The user selected **F/A-18C** and confirmed DCS runs on a separate simulator PC.
+No local installation or trial was activated. Standalone DCS on the development
+host was recommended for keyboard/mouse cockpit testing, subject to the user's
+choice; no flight-control hardware is needed for the initial parked checks.
+
+Added exact-identity Hornet `RFI_DCS2` export and host reconstruction for the
+AAU-52 standby indicated altitude/QNH drums, plus SAI slip. These are experimental
+read-only mappings, separate from HUD BARO/RDR selection. Nonfinite/range-invalid
+packets reject atomically; missing/ambiguous cyclic drums clear the affected
+quantity. Pressure altitude and turn-rate scale remain unqualified and missing.
+
+Fresh follow-up checks:
+
+- 307 Rust workspace/all-target MSFS-feature tests pass (three new Hornet cases).
+- 13 focused DCS Python tests pass: nine real Lua 5.1 exporter tests and four
+  native UDP-to-desktop receiver checks. The Hornet fixture delivered 12,345 ft,
+  29.92 inHg and -0.25 slip; pressure altitude/turn stayed missing.
+- Live DCS, real cockpit drum transitions, failures and board comparison remain
+  unperformed. `docs/DCS-FA18C-QUALIFICATION.md` contains the mapping and checklist.

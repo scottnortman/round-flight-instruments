@@ -36,9 +36,11 @@ end
 local function send(state, model, values)
     if not udp then return end
     sequence = sequence + 1
-    local packet = string.format("RFI_DCS1 %.0f %.0f %.0f %.0f %s %s %s",
-        session, sequence, epochMs(), math.max(0, math.floor(model * 1000)),
-        aircraft or "00", state, values or "- - - - -")
+    local hornet = aircraft == "46412d3138435f686f726e6574"
+    local missing = hornet and "- - - - - - - - - - - -" or "- - - - -"
+    local packet = string.format("%s %.0f %.0f %.0f %.0f %s %s %s",
+        hornet and "RFI_DCS2" or "RFI_DCS1", session, sequence, epochMs(),
+        math.max(0, math.floor(model * 1000)), aircraft or "00", state, values or missing)
     if #packet <= 512 then udp:send(packet) end
 end
 local function start()
@@ -71,9 +73,19 @@ local function frame()
         local ok, p, b = pcall(LoGetADIPitchBankYaw)
         if ok then pitch, bank = p, b end
     end
-    send(state, model, table.concat({number(pitch), number(bank),
+    local values = {number(pitch), number(bank),
         number(read(LoGetIndicatedAirSpeed)), number(read(LoGetMagneticYaw)),
-        number(read(LoGetVerticalVelocity))}, " "))
+        number(read(LoGetVerticalVelocity))}
+    if selfData.Name == "FA-18C_hornet" then
+        local panel = type(GetDevice) == "function" and read(function() return GetDevice(0) end) or nil
+        -- Stock Hornet AAU-52 drums, then SAI slip. Keep raw positions on the
+        -- wire; the host owns units/decoding. Do not use cabin pressure arg 285.
+        for _, argument in ipairs({220, 219, 218, 223, 222, 221, 207}) do
+            local value = panel and read(function() return panel:get_argument_value(argument) end) or nil
+            values[#values + 1] = number(value)
+        end
+    end
+    send(state, model, table.concat(values, " "))
 end
 local function stop()
     if udp then send("disconnected", lastModel or 0); udp:close(); udp = nil end

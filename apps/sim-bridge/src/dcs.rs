@@ -1,5 +1,6 @@
 //! Local DCS Export.lua telemetry. This first milestone is deliberately read-only.
-//! Cockpit indicated altitude, pressure setting and turn/slip need aircraft bindings.
+//! Includes experimental stock F/A-18C standby altitude/QNH/slip bindings.
+mod hornet;
 use crate::{Capabilities, Observation, RecoveryReason, SimulatorProvider, SIX_PACK_READINGS};
 use simulator_link::measurements::{Key, Measurement, Measurements, Quantity, Value};
 use simulator_link::{Lifecycle, Provider};
@@ -37,7 +38,8 @@ fn decode(bytes: &[u8], wall_ms: u64) -> Option<Packet> {
         .ok()?
         .split_ascii_whitespace()
         .collect();
-    if fields.len() != 12 || fields[0] != "RFI_DCS1" {
+    let hornet_packet = fields.first() == Some(&"RFI_DCS2") && fields.len() == 19;
+    if !hornet_packet && (fields.len() != 12 || fields[0] != "RFI_DCS1") {
         return None;
     }
     let session = integer(fields[1]).filter(|v| *v != 0)?;
@@ -60,6 +62,9 @@ fn decode(bytes: &[u8], wall_ms: u64) -> Option<Packet> {
         return None;
     }
     let state = Lifecycle::parse(fields[6])?;
+    if hornet_packet && !aircraft.eq_ignore_ascii_case(hornet::AIRCRAFT_HEX) {
+        return None;
+    }
     let mut measurements = Measurements::new();
     for (index, quantity, factor) in [
         (7, Quantity::PitchDeg, 180. / std::f64::consts::PI),
@@ -103,6 +108,33 @@ fn decode(bytes: &[u8], wall_ms: u64) -> Option<Packet> {
                 age_ms: wall_ms.saturating_sub(sent_ms) as u32,
             })
             .ok()?;
+    }
+    if hornet_packet {
+        let mut raw = [None; 7];
+        for (index, item) in raw.iter_mut().enumerate() {
+            let word = fields[12 + index];
+            if word == "-" {
+                continue;
+            }
+            let v = word.parse::<f64>().ok()?;
+            let low = if index == 6 { -1. } else { 0. };
+            if !v.is_finite() || !(low..=1.).contains(&v) {
+                return None;
+            }
+            *item = Some(v);
+        }
+        for (quantity, value) in hornet::readings(raw) {
+            measurements
+                .push(Measurement {
+                    key: Key::primary(quantity),
+                    value: match value {
+                        Some(v) if state == Lifecycle::Running => Value::Valid(v),
+                        _ => Value::Missing,
+                    },
+                    age_ms: wall_ms.saturating_sub(sent_ms) as u32,
+                })
+                .ok()?;
+        }
     }
     Some(Packet {
         session,
@@ -323,6 +355,88 @@ mod tests {
         }
         let missing = "RFI_DCS1 10 1 1000 0 00 loading - - - - -";
         assert!(decode(missing.as_bytes(), 1000).is_some());
+    }
+    fn hornet_wire(raw: &str) -> String {
+        format!(
+            "RFI_DCS2 10 1 1000 1 {} running 0.1 -0.2 51.444444444 -0.1 5.08 {raw}",
+            hornet::AIRCRAFT_HEX
+        )
+    }
+    #[test]
+    fn hornet_standby_drums_are_decoded_without_using_geometric_altitude() {
+        let p = decode(
+            hornet_wire("0.1 0.2 0.345 0.6 0.9 0.2 -0.25").as_bytes(),
+            1020,
+        )
+        .unwrap();
+        let o = Stream::new().accept(p, 50).unwrap();
+        assert_eq!(value(&o, Quantity::IndicatedAltitudeFt), 12345.);
+        assert!((value(&o, Quantity::BarometerInHg) - 29.92).abs() < 1e-9);
+        assert_eq!(value(&o, Quantity::SlipBall), -0.25);
+        assert!(o
+            .measurements
+            .get(Key::primary(Quantity::PressureAltitudeFt))
+            .is_none());
+        assert!(o
+            .measurements
+            .get(Key::primary(Quantity::TurnRateDps))
+            .is_none());
+        assert!(o.measurements.iter().all(|m| m.age_ms == 20));
+    }
+    #[test]
+    fn hornet_ambiguous_wrapped_and_missing_drums_clear_only_affected_readings() {
+        for raw in [
+            "1 0.2 0.345 0.6 0.9 0.2 -",
+            "0.9 0.9 0.99 0.6 0.9 0.2 -",
+            "- 0.2 0.345 0.6 0.9 0.2 -",
+        ] {
+            let p = decode(hornet_wire(raw).as_bytes(), 1000).unwrap();
+            let o = Stream::new().accept(p, 0).unwrap();
+            assert_eq!(
+                o.measurements
+                    .get(Key::primary(Quantity::IndicatedAltitudeFt))
+                    .unwrap()
+                    .value,
+                Value::Missing
+            );
+            assert!((value(&o, Quantity::BarometerInHg) - 29.92).abs() < 1e-9);
+        }
+        let p = decode(hornet_wire("0 0 0.5 - 0.9 0.2 1").as_bytes(), 1000).unwrap();
+        let o = Stream::new().accept(p, 0).unwrap();
+        assert_eq!(value(&o, Quantity::IndicatedAltitudeFt), 500.);
+        assert_eq!(
+            o.measurements
+                .get(Key::primary(Quantity::BarometerInHg))
+                .unwrap()
+                .value,
+            Value::Missing
+        );
+    }
+    #[test]
+    fn hornet_payload_is_aircraft_scoped_bounded_and_cleared_on_pause() {
+        let wire = hornet_wire("0.1 0.2 0.345 0.6 0.9 0.2 0");
+        for bad in [
+            wire.replace(hornet::AIRCRAFT_HEX, "54462d353144"),
+            wire.replace("0.345", "1.1"),
+            wire.replace("0.345", "NaN"),
+            format!("{wire} 0"),
+        ] {
+            assert!(decode(bad.as_bytes(), 1000).is_none());
+        }
+        let paused = decode(wire.replace("running", "paused").as_bytes(), 1000).unwrap();
+        assert!(paused
+            .measurements
+            .iter()
+            .all(|m| m.value == Value::Missing));
+        for (raw, expected) in [
+            ("0 0 0 0.4 0.1 0 0", 28.10),
+            ("0 0.9 0.999 0.8 0.9 0.9 0", 30.99),
+        ] {
+            let o = Stream::new()
+                .accept(decode(hornet_wire(raw).as_bytes(), 1000).unwrap(), 0)
+                .unwrap();
+            assert!((value(&o, Quantity::BarometerInHg) - expected).abs() < 1e-9);
+        }
     }
     #[test]
     fn duplicates_and_reordering_do_not_extend_the_disconnect_deadline() {
