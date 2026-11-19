@@ -26,6 +26,7 @@ const HELP: &str = r#"Round Instruments native connector (development milestone)
   instrument-connector run --config device.json --msfs --dll PATH [--writeback]
   instrument-connector run --desktop PATH_TO_DESKTOP_CLI --synthetic 5
   instrument-connector run --desktop PATH_TO_DESKTOP_CLI --replay FILE
+  instrument-connector run --config device.json --dcs 127.0.0.1:7790 --sixpack
   instrument-connector run --desktop PATH_TO_DESKTOP_CLI --switch-demo
 Run options: --log-dir PATH (default logs), --duration SECONDS,
              --diagnostics, --frame-timing (hardware only), --sixpack (T2 firmware)
@@ -35,6 +36,8 @@ Aircraft switches reconnect automatically; no restart or flag change is needed.
 --writeback optionally enables gauge-to-MSFS edits and persists across switches.
 Ctrl+C sends Disconnected and releases the port.
 --switch-demo runs three synthetic sessions to test recovery without MSFS.
+DCS is an experimental read-only Export.lua provider. Use --sixpack; aircraft
+altimeter/QNH/turn bindings and tray selection are not yet implemented.
 "#;
 fn main() {
     #[cfg(all(windows, feature = "msfs"))]
@@ -63,7 +66,7 @@ fn options(args: &[String]) -> io::Result<BTreeMap<String, String>> {
             "--msfs" | "--writeback" | "--diagnostics" | "--frame-timing" | "--switch-demo"
             | "--sixpack" | "--app-status" => String::new(),
             "--port" | "--config" | "--dll" | "--desktop" | "--synthetic" | "--replay"
-            | "--gauge-profile" | "--log-dir" | "--duration" | "--stop-file" | "--synthetic-age-ms" => it
+            | "--gauge-profile" | "--log-dir" | "--duration" | "--stop-file" | "--synthetic-age-ms" | "--dcs" => it
                 .next()
                 .filter(|v| !v.starts_with("--"))
                 .ok_or_else(|| io::Error::other(format!("value needed for {key}")))?
@@ -120,8 +123,11 @@ fn run() -> io::Result<()> {
         return Err(io::Error::other("--synthetic-age-ms requires --synthetic"));
     }
     let writeback = opts.contains_key("--writeback");
+    if opts.contains_key("--dcs") && (!opts.contains_key("--sixpack") || opts.contains_key("--gauge-profile")) {
+        return Err(io::Error::other("DCS requires --sixpack; live aircraft profiles are not yet supported for DCS"));
+    }
     let hardware = opts.contains_key("--config");
-    if ["--msfs", "--synthetic", "--replay", "--switch-demo"]
+    if ["--msfs", "--synthetic", "--replay", "--switch-demo", "--dcs"]
         .iter()
         .filter(|k| opts.contains_key(**k))
         .count()
@@ -210,6 +216,9 @@ fn create_provider(
             let _ = path;
             Err(io::Error::other("build on Windows with --features msfs"))
         }
+    } else if let Some(address) = opts.get("--dcs") {
+        let address = address.parse().map_err(io::Error::other)?;
+        Ok(Box::new(sim_bridge::dcs::Dcs::bind(address)?))
     } else if let Some(s) = opts.get("--synthetic") {
         let age = opts.get("--synthetic-age-ms").map_or(Ok(0), |v| v.parse::<u32>().map_err(io::Error::other))?;
         Ok(Box::new(Synthetic::new(seconds(s)? * 1000)?.with_sample_age(age)?))

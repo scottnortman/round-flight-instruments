@@ -202,7 +202,9 @@ from simulator, aircraft and USB changes. Its isolated SimConnect worker can be
 replaced without restarting the app. Simulator readings remain authoritative;
 only explicit Apply actions on Altimeter or Combined can write the barometer.
 Background gauges stay read-only. The user has tested MSFS 2020; other simulator
-versions and aircraft require qualification. DCS is planned.
+versions and aircraft require qualification. An [experimental native DCS
+telemetry path](docs/DCS-INTEGRATION.md) is in development on this branch;
+the published v0.2.0 installer remains MSFS-only.
 
 Use the [Windows host setup guide](docs/WINDOWS-DRIVER-SETUP.md) and
 [six-pack test checklist](docs/SIX-PACK.md). The older Python bridge and its

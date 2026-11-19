@@ -1,6 +1,7 @@
 //! Host-side provider boundary. Simulator SDKs stay behind this interface.
 #![forbid(unsafe_code)]
 pub mod msfs;
+pub mod dcs;
 use simulator_link::measurements::{Key, Measurement, Measurements, Quantity, Value};
 use simulator_link::{Datum, Frame, Lifecycle, Provider};
 use std::{io, io::BufRead};

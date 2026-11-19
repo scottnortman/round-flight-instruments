@@ -1,0 +1,123 @@
+# DCS integration: first telemetry milestone
+
+Development branch: `feature/dcs-integration`, based on released `v0.2.0`.
+The released installer and firmware are unchanged. This is an experimental
+native connector path, not a claim of live DCS qualification or a new installer.
+
+## Initial scope
+
+The read-only Export.lua adapter sends local UDP telemetry into the existing
+SimulatorProvider and T2 board session. It currently transports native pitch,
+bank, indicated airspeed, magnetic heading and vertical velocity. Rust converts
+radians to degrees, m/s to knots and m/s to ft/min, and validates each snapshot.
+
+Indicated altitude, pressure altitude, cockpit QNH, turn rate and slip remain
+**missing** until the first aircraft's bindings are implemented and qualified.
+Geometric sea-level altitude and atmospheric pressure are not substitutes for
+the cockpit altimeter and its pressure setting. Airspeed, Attitude, Heading
+and VSI can receive data; Altimeter/Combined altitude/Turn should show missing
+fields. Aircraft-specific instrument failures and calibration/sign comparisons
+still need live testing. DCS cockpit bank/pitch sign compatibility is unqualified.
+
+The native tray still selects MSFS. DCS uses the developer connector command
+below; live aircraft profiles and all DCS writeback are rejected. No firmware
+update is required for this T2 telemetry milestone.
+
+## Install the export on the DCS PC
+
+1. Close DCS. Back up its Saved Games `Scripts/Export.lua` if present.
+2. Copy `integrations/dcs/RoundInstrumentsExport.lua` into
+   `%USERPROFILE%\Saved Games\DCS\Scripts\` (use your actual DCS Saved Games
+   folder, including `DCS.openbeta` if applicable).
+3. Append this line to `Scripts/Export.lua`, keeping existing contents:
+
+   ```lua
+   dofile(lfs.writedir() .. "Scripts/RoundInstrumentsExport.lua")
+   ```
+
+4. Launch DCS and enter a cockpit with ownship export permitted. The adapter
+   uses DCS's bundled LuaSocket and sends only to `127.0.0.1:7790` at up to 60 Hz.
+   Its hooks chain existing Start/AfterNextFrame/Stop callbacks. It never calls
+   `LoSetCommand`, cockpit `performClickableAction` or any inbound command API.
+
+Installation is manual and reversible; this branch does not alter your DCS files.
+Remove the added line to disable it. Test coexistence with any other installed
+export tools before relying on the stream. Multiplayer export restrictions are
+respected; absent exports produce missing data rather than a demo fallback.
+
+## Run the development connector
+
+Build on the simulator PC:
+
+```powershell
+cargo build -p instrument-connector -p desktop-cli --locked
+```
+
+For an already enrolled board, close the installed tray to release its COM port:
+
+```powershell
+.\target\debug\instrument-connector.exe run --config device.json --dcs 127.0.0.1:7790 --sixpack
+```
+
+Use your existing enrollment configuration path; `device.json` is an example.
+For an isolated desktop receiver with no board:
+
+```powershell
+.\target\debug\instrument-connector.exe run --desktop .\target\debug\desktop-cli.exe --dcs 127.0.0.1:7790 --sixpack
+```
+
+Start only one receiver on the port. Ctrl+C invalidates readings and releases
+the device. No network firewall opening is required for this loopback-only path.
+
+## Freshness and lifecycle contract
+
+The bounded ASCII packet contains protocol version, source epoch, sequence,
+wall-clock send milliseconds, model milliseconds, hex-encoded aircraft name,
+lifecycle, then five native SI values (or `-` for unavailable). Maximum 512 bytes;
+32 datagrams maximum are inspected per poll. The receiver accepts loopback only.
+It rejects malformed, nonfinite, out-of-range, duplicate, reordered, oversized,
+over-100-ms-old or over-25-ms-future snapshots. Sender and receiver use the same
+PC clock; remote-host transport is outside this milestone.
+
+Each successful poll returns only a newly received observation, carrying its
+transport age. No sample is replayed or made fresh on an empty socket. Pause
+or missing ownship clears the five values. If DCS stops calling export hooks,
+normal field expiry still applies. After one second without an accepted packet,
+an established stream disconnects. Mission epoch/aircraft changes and backwards
+model time invalidate the old session before the connector creates a new one.
+An empty initial socket waits with unavailable data; it does not imply a
+confirmed simulator connection. UDP is not an authenticated protocol.
+
+## Development checks
+
+```powershell
+cargo test --workspace --all-targets --features instrument-connector/msfs --locked
+cargo clippy --workspace --all-targets --features instrument-connector/msfs --locked -- -D warnings
+cargo build -p instrument-connector -p desktop-cli -p sim-bridge --features instrument-connector/msfs --locked
+python -m unittest discover -s scripts -p 'test_dcs_connector.py'
+```
+
+`test_dcs_export.py` executes the actual export script using the optional
+development package `lupa` and its Lua 5.1 runtime; it skips if that package is
+unavailable. It verifies packets, pause/restart, ownship restrictions, hook
+coexistence, bounded sends and disconnect without a simulator. These are mock
+API tests, not live simulator qualification. The native integration test sends
+real UDP datagrams through the connector and desktop T2 receiver.
+
+## Qualification still required
+
+- Choose the first aircraft (TF-51D/P-51D was proposed; answer may change it).
+- Identify and verify cockpit indicated altitude, QNH, turn and slip outputs.
+- Compare pitch/bank signs, magnetic heading, KIAS versus cockpit units, VSI,
+  pause, mission stop, aircraft changes, restricted export and source loss.
+- Add aircraft-scoped pressure control with command expiry/readback only when
+  the module's interface and mapping have been independently verified.
+- Add tray selection, DCS profile activation and a packaged test installer after
+  the native path is qualified. No simulator setting is changed by this branch.
+
+Primary implementation references consulted: the
+[DCS-BIOS project](https://github.com/DCS-Skunkworks/dcs-bios), its
+[common export measurements](https://github.com/DCS-Skunkworks/dcs-bios/blob/main/Scripts/DCS-BIOS/lib/modules/common_modules/CommonData.lua)
+and [P-51D module](https://github.com/DCS-Skunkworks/dcs-bios/blob/main/Scripts/DCS-BIOS/lib/modules/aircraft_modules/P-51D.lua).
+Those GPL sources are references; this adapter is independently authored and
+does not bundle or copy DCS-BIOS. DCS-BIOS installation is not required.
