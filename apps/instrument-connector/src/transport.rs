@@ -10,6 +10,31 @@ use std::{
 const LIMIT: usize = 1024;
 const TIMEOUT: Duration = Duration::from_millis(200);
 
+fn apply_profile(
+    device: &mut impl DeviceLink,
+    profile: instrument_core::gauge_profile::Profile,
+    session: u64,
+) -> io::Result<()> {
+    let mut packet = String::new();
+    profile.encode(session, &mut packet).map_err(io::Error::other)?;
+    let expected = format!(
+        "OK gauge_profile id={} revision={} session={session} airspeed_max={} linear={} limits={} vsi_max={}",
+        profile.id, profile.revision, profile.airspeed_max, profile.linear,
+        profile.limits.is_some(), profile.vsi_max
+    );
+    let ack = device.request(&packet)?;
+    if ack != expected {
+        device.abandon();
+        return Err(io::Error::other(format!("Aircraft profile was not acknowledged: {ack}")));
+    }
+    let active = device.request("profile status")?;
+    if active != expected {
+        device.abandon();
+        return Err(io::Error::other(format!("Board profile readback differs from the requested settings: {active}")));
+    }
+    Ok(())
+}
+
 /// Sends one atomic configuration after each new T2 session handshake and
 /// before the session owner publishes telemetry or enables aircraft controls.
 pub struct ProfileDevice<D> { device:D, profile:aircraft_profiles::Profile }
@@ -28,11 +53,8 @@ impl<D:DeviceLink> DeviceLink for ProfileDevice<D> {
         if command.starts_with("source external2 ") && response.starts_with("OK ") {
             let session=command.split_ascii_whitespace().last().and_then(|s|s.parse::<u64>().ok()).ok_or_else(||io::Error::other("Invalid session"))?;
             let profile=self.profile.live()?;
-            let mut packet=String::new();profile.encode(session,&mut packet).map_err(io::Error::other)?;
-            let ack=self.device.request(&packet)?;
-            let expected=format!("OK gauge_profile id={} revision={} session={session} airspeed_max={} linear={} limits={} vsi_max={}",profile.id,profile.revision,profile.airspeed_max,profile.linear,profile.limits.is_some(),profile.vsi_max);
-            if ack!=expected {self.device.abandon();return Err(io::Error::other(format!("Profile delivery was not acknowledged: {ack}")));}
-            println!("PROFILE {}",serde_json::json!({"name":self.profile.name,"id":self.profile.profile_uuid,"revision":self.profile.revision,"session":session,"applied":true}));
+            apply_profile(&mut self.device, profile, session)?;
+            println!("PROFILE {}",serde_json::json!({"name":self.profile.name,"id":self.profile.profile_uuid,"revision":self.profile.revision,"session":session,"applied":true,"airspeed_max":profile.airspeed_max,"vsi_max":profile.vsi_max}));
         }
         Ok(response)
     }
@@ -41,6 +63,51 @@ impl<D:DeviceLink> DeviceLink for ProfileDevice<D> {
 pub trait Wire {
     fn send(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()>;
     fn line(&mut self, deadline: Instant) -> io::Result<Vec<u8>>;
+}
+
+/// Selects imported display profiles only after the provider identifies the
+/// aircraft, and applies them before publishing the first observation.
+pub struct AircraftDevice<D> {
+    device:D, catalog:aircraft_profiles::selection::Catalog,
+    session:Option<u64>, capabilities:String, identity:Option<String>,
+}
+impl<D:DeviceLink> AircraftDevice<D> {
+    pub fn new(device:D,catalog:aircraft_profiles::selection::Catalog)->Self {
+        Self{device,catalog,session:None,capabilities:String::new(),identity:None}
+    }
+}
+impl<D:DeviceLink> DeviceLink for AircraftDevice<D> {
+    fn abandon(&mut self) {self.device.abandon();}
+    fn request(&mut self,command:&str)->io::Result<String> {
+        let response=self.device.request(command)?;
+        if command=="protocol capabilities" {self.capabilities=response.clone();}
+        if command.starts_with("source external2 ") && response.starts_with("OK ") {
+            self.session=command.split_ascii_whitespace().last().and_then(|s|s.parse().ok());self.identity=None;
+        }
+        Ok(response)
+    }
+    fn select_aircraft(&mut self,identity:Option<&str>)->io::Result<bool> {
+        let Some(identity)=identity else{return Ok(false);};
+        if self.identity.as_deref()==Some(identity) {return Ok(true);}
+        if self.identity.is_some() {return Err(io::Error::other("Aircraft changed without a fresh device session."));}
+        let session=self.session.ok_or_else(||io::Error::other("Aircraft profile delivery requires a T2 session."))?;
+        if let Some(p)=self.catalog.selected(identity) {
+            if !self.capabilities.split_ascii_whitespace().any(|s|s=="gauge_config=G1") {
+                if self.catalog.manual {
+                    return Err(io::Error::other(format!("Profile '{}' requires G1 board support.",p.name)));
+                }
+                println!("PROFILE {}",serde_json::json!({"session":session,"aircraft":identity,"applied":false,"name":"Default gauges; firmware does not support G1 profile settings"}));
+                self.identity=Some(identity.to_owned());
+                return Ok(true);
+            }
+            let profile=p.live()?;
+            apply_profile(&mut self.device, profile, session)?;
+            println!("PROFILE {}",serde_json::json!({"name":p.name,"id":p.profile_uuid,"revision":p.revision,"session":session,"aircraft":identity,"applied":true,"airspeed_max":profile.airspeed_max,"vsi_max":profile.vsi_max}));
+        }else {
+            println!("PROFILE {}",serde_json::json!({"session":session,"aircraft":identity,"applied":false,"name":"Default gauges; no matching aircraft profile"}));
+        }
+        self.identity=Some(identity.to_owned());Ok(true)
+    }
 }
 pub struct TextDevice<W: Wire> {
     wire: W,
@@ -301,27 +368,53 @@ impl Drop for DesktopWire {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn automatic_profiles_wait_for_identity_check_capabilities_and_reset_on_new_sessions() {
+        struct Device {app:instrument_core::App}
+        impl DeviceLink for Device {
+            fn request(&mut self,c:&str)->io::Result<String> {
+                Ok(text_cli::execute(&mut self.app,text_cli::parse(c),0).as_str().trim().replace(" jet_data=J1",""))
+            }
+        }
+        let mut p=aircraft_profiles::Profile::f15c(instrument_core::device::Uuid::v4([1;16]));p.revision=1;
+        let mut app=instrument_core::App::new();app.tick(0);
+        let catalog=aircraft_profiles::selection::Catalog::new(vec![p.clone()],false).unwrap();
+        let mut d=AircraftDevice::new(Device{app},catalog);
+        d.request("protocol capabilities").unwrap();d.request("source external2 synthetic 7").unwrap();
+        assert!(d.device.app.gauge_profile().is_none());
+        assert!(!d.select_aircraft(None).unwrap());
+        d.select_aircraft(Some("F-15C")).unwrap();assert_eq!(d.device.app.gauge_profile(),Some(p.live().unwrap()));
+        assert!(d.select_aircraft(Some("Other aircraft")).is_err());
+        d.request("source external2 synthetic 8").unwrap();d.select_aircraft(Some("Other aircraft")).unwrap();
+        assert!(d.device.app.gauge_profile().is_none());
+    }
+    #[test]
     fn profile_is_acknowledged_for_each_new_session_and_wrong_revision_fails_closed() {
         use super::*;
-        struct Device {app:instrument_core::App,bad:bool,abandoned:bool}
+        struct Device {app:instrument_core::App,bad:bool,stale_readback:bool,abandoned:bool}
         impl DeviceLink for Device {
             fn request(&mut self,c:&str)->io::Result<String> {
                 let r=text_cli::execute(&mut self.app,text_cli::parse(c),0).as_str().trim().to_string();
-                Ok(if self.bad && c.starts_with("G1 ") {r.replace("revision=1","revision=99")}else{r})
+                Ok(if self.bad && c.starts_with("G1 ") {r.replace("revision=1","revision=99")}
+                   else if self.stale_readback && c == "profile status" {"OK gauge_profile id=none".into()}
+                   else {r})
             }
             fn abandon(&mut self){self.abandoned=true;}
         }
         let mut profile=aircraft_profiles::Profile::new(instrument_core::device::Uuid::parse("00000000-0000-4000-8000-000000000001").unwrap());
         profile.aircraft.package="fixture".into();profile.aircraft.variant="fixture".into();profile.revision=1;
         let mut app=instrument_core::App::new();app.tick(0);
-        let mut d=ProfileDevice::new(Device{app,bad:false,abandoned:false},profile.clone()).unwrap();
+        let mut d=ProfileDevice::new(Device{app,bad:false,stale_readback:false,abandoned:false},profile.clone()).unwrap();
         d.request("protocol capabilities").unwrap();
         for session in [10,11] {
             d.request(&format!("source external2 synthetic {session}")).unwrap();
             assert_eq!(d.device.app.gauge_profile(),Some(profile.live().unwrap()));
             assert!(d.device.app.control_request().is_none());
         }
-        d.device.bad=true;assert!(d.request("source external2 synthetic 12").is_err());assert!(d.device.abandoned);
+        d.device.stale_readback=true;
+        assert!(d.request("source external2 synthetic 12").unwrap_err().to_string().contains("readback"));
+        assert!(d.device.abandoned);
+        d.device.stale_readback=false;d.device.bad=true;
+        assert!(d.request("source external2 synthetic 13").is_err());
     }
     use super::*;
     use std::{cell::Cell, collections::VecDeque, rc::Rc};

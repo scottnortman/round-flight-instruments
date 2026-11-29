@@ -81,7 +81,14 @@ pub fn run(
     let mut session_id = initial_id;
     let mut probe_due = None;
     let mut numeric_seen = false;
-    println!("Connected: source={kind} session={session_id} profile={profile} writeback={}; Ctrl+C to stop.",options.writeback);
+    let mut last_telemetry = None;
+    let mut screen = "unknown".to_owned();
+    let mut lifecycle = "waiting_for_export".to_owned();
+    if kind == "dcs" {
+        println!("Device connected; waiting for DCS export on 127.0.0.1:7790. Enter a powered cockpit. Controls are read-only.");
+    } else {
+        println!("Connected: source={kind} session={session_id} profile={profile} writeback={}; Ctrl+C to stop.",options.writeback);
+    }
     let outcome = (|| -> io::Result<&str> {
         log.record(json!({"start":{"session":session_id,"source":kind,"profile":profile,"writeback":options.writeback}}))?;
         loop {
@@ -96,20 +103,15 @@ pub fn run(
             let tick = active.poll()?;
             if !numeric_seen {
                 if let Some((wire, _)) = &tick.telemetry {
-                    let (running, sequence, indicated, baro) = if options.multi {
-                        use simulator_link::measurements::{Key, Quantity, Value};
+                    let (running, sequence, numeric) = if options.multi {
+                        use simulator_link::measurements::Value;
                         let f = simulator_link::multi::Frame::decode(wire)
                             .map_err(|e| io::Error::other(format!("encoded T2: {e:?}")))?;
-                        let valid = |q| {
-                            f.measurements
-                                .get(Key::primary(q))
-                                .is_some_and(|m| matches!(m.value, Value::Valid(_)))
-                        };
+                        let numeric = f.measurements.iter().any(|m|matches!(m.value,Value::Valid(_)));
                         (
                             f.state == Lifecycle::Running,
                             f.sequence,
-                            valid(Quantity::IndicatedAltitudeFt),
-                            valid(Quantity::BarometerInHg),
+                            numeric,
                         )
                     } else {
                         let f = Frame::decode(wire)
@@ -117,11 +119,10 @@ pub fn run(
                         (
                             f.state == Lifecycle::Running,
                             f.sequence,
-                            matches!(f.indicated_ft, Datum::Value(_)),
-                            matches!(f.baro_inhg, Datum::Value(_)),
+                            matches!(f.indicated_ft, Datum::Value(_)) && matches!(f.baro_inhg, Datum::Value(_)),
                         )
                     };
-                    if running && indicated && baro {
+                    if running && numeric {
                         numeric_seen = true;
                         // Allow several presentations, without sleeping or stopping
                         // telemetry. One readback per session, not steady polling.
@@ -137,20 +138,23 @@ pub fn run(
                     }
                 }
             }
+            if let Some((wire, ack)) = &tick.telemetry {
+                screen = connector_runtime::attribute(ack, "instrument")
+                    .unwrap_or("altimeter").to_owned();
+                lifecycle = wire.split_ascii_whitespace()
+                    .nth(if options.multi { 4 } else { 5 })
+                    .unwrap_or("unknown").to_owned();
+                last_telemetry = Some(Instant::now());
+            }
             if options.app_status && app_update.elapsed() >= Duration::from_secs(1) {
-                if let Some((wire, ack)) = &tick.telemetry {
-                    let instrument =
-                        connector_runtime::attribute(ack, "instrument").unwrap_or("altimeter");
-                    let lifecycle = wire
-                        .split_ascii_whitespace()
-                        .nth(if options.multi { 4 } else { 5 })
-                        .unwrap_or("unknown");
-                    println!(
-                        "STATUS {}",
-                        json!({"source":kind,"profile":profile,"instrument":instrument,"state":lifecycle,"writeback":options.writeback,"frames":active.statistics().frames})
-                    );
-                    app_update = Instant::now();
-                }
+                let state = if kind == "dcs"
+                    && last_telemetry.is_none_or(|t|t.elapsed() >= Duration::from_secs(1))
+                { "waiting_for_export" } else { &lifecycle };
+                println!(
+                    "STATUS {}",
+                    json!({"source":kind,"profile":profile,"instrument":screen,"state":state,"writeback":options.writeback,"frames":active.statistics().frames,"jet_data":active.supports_jet_data(),"aircraft":active.aircraft_identity()})
+                );
+                app_update = Instant::now();
             }
             record_tick(log, tick, start)?;
             if active.state() == State::Disconnected {
@@ -193,6 +197,8 @@ pub fn run(
                             diagnostic = Instant::now();
                             probe_due = None;
                             numeric_seen = false;
+                            last_telemetry = None;
+                            lifecycle = "waiting_for_export".into();
                             log.record(json!({"start":{"session":session_id,"source":kind,"profile":profile,
                                 "writeback":writeback,"recovered":true,"elapsed_ms":start.elapsed().as_millis()}}))?;
                             println!("Reconnected: session={session_id}; waiting for fresh {kind} readings. Automatic gauge synchronization is active, writeback={writeback}. No restart or flag change needed.");

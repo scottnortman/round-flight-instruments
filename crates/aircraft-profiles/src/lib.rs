@@ -2,11 +2,13 @@
 #![forbid(unsafe_code)]
 pub mod preview;
 pub mod store;
+pub mod selection;
+pub use aircraft_bindings;
 use instrument_core::device::Uuid;
 use serde::{Deserialize, Serialize};
 use std::{fmt, io};
 
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 pub const MAX_PROFILE_BYTES: usize = 65_536;
 pub const MAX_PROFILES: usize = 256;
 
@@ -216,8 +218,51 @@ pub struct Profile {
     pub name: String,
     pub aircraft: Aircraft,
     pub gauges: Gauges,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bindings: Option<aircraft_bindings::Bindings>,
 }
 impl Profile {
+    /// DCS F-15C manual, pp. 38/41: IAS/Mach presentation and a jet VVI range.
+    /// No fixed light-aircraft arcs or certified operating limits are asserted.
+    pub fn f15c(id: Uuid) -> Self {
+        let mut p = Self::new(id);
+        p.name = "F-15C Flaming Cliffs".into();
+        p.aircraft = Aircraft { simulator: Simulator::Dcs, package: "F-15C".into(), variant: "Flaming Cliffs".into() };
+        p.gauges.airspeed.full_scale_kias = 1000;
+        p.gauges.airspeed.scale = AirspeedScale::Linear;
+        p.gauges.vertical_speed.full_scale_fpm = 6000;
+        p.bindings = Some(aircraft_bindings::f15c());
+        p
+    }
+    /// The same defaults are used for installed profiles and live discovery.
+    pub fn dcs_aircraft(id: Uuid, identity: &str, package: &str) -> Self {
+        use aircraft_bindings::{DCS_DEFAULT_ID, F5_FC, F5_FULL};
+        if identity == "F-15C" {
+            return Self::f15c(id);
+        }
+        let (name, speed, bindings) = match identity {
+            F5_FULL => ("F-5E Tiger II", 850, aircraft_bindings::f5()),
+            F5_FC => ("F-5E Flaming Cliffs", 850, aircraft_bindings::dcs_standard(identity)),
+            "FA-18C_hornet" => ("F/A-18C Hornet", 1000, aircraft_bindings::hornet()),
+            DCS_DEFAULT_ID => ("Standard DCS gauges", 1000, aircraft_bindings::dcs_standard(identity)),
+            _ => (identity, 1000, aircraft_bindings::dcs_standard(identity)),
+        };
+        let mut profile = Self::new(id);
+        profile.name = name.into();
+        profile.aircraft = Aircraft {
+            simulator: Simulator::Dcs,
+            package: package.into(),
+            variant: identity.into(),
+        };
+        profile.gauges.airspeed.full_scale_kias = speed;
+        profile.gauges.airspeed.scale = AirspeedScale::Linear;
+        profile.gauges.vertical_speed.full_scale_fpm = 6000;
+        // Generic live display settings require no catalog entry or exact binding.
+        if identity != DCS_DEFAULT_ID {
+            profile.bindings = Some(bindings);
+        }
+        profile
+    }
     pub fn new(id: Uuid) -> Self {
         Self {
             schema_version: SCHEMA_VERSION,
@@ -230,6 +275,7 @@ impl Profile {
                 variant: String::new(),
             },
             gauges: Gauges::default(),
+            bindings: None,
         }
     }
     pub fn validate(&self) -> Result<(), ValidationError> {
@@ -242,6 +288,13 @@ impl Profile {
         text(&self.name, 100, "Profile name", true)?;
         text(&self.aircraft.package, 160, "Aircraft package", true)?;
         text(&self.aircraft.variant, 160, "Aircraft variant", true)?;
+        if let Some(bindings) = &self.bindings {
+            if self.aircraft.simulator == Simulator::Msfs2024 { return Err(invalid("MSFS 2024 bindings are not supported by the current connector.")); }
+            if self.aircraft.simulator == Simulator::Dcs && bindings.matches(aircraft_bindings::DCS_DEFAULT_ID) {
+                return Err(invalid("The wildcard is reserved for standard DCS gauges."));
+            }
+            bindings.validate(self.aircraft.simulator == Simulator::Dcs).map_err(|e|invalid(&e.to_string()))?;
+        }
         self.gauges.validate()
     }
     pub fn from_json(bytes: &[u8]) -> Result<Self, ValidationError> {
@@ -251,13 +304,31 @@ impl Profile {
         let bytes = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
         let mut result: Self = serde_json::from_slice(bytes)
             .map_err(|e| invalid(&format!("Invalid profile JSON: {e}")))?;
+        if result.schema_version == 1 && result.bindings.is_none() { result.schema_version = SCHEMA_VERSION; }
+        if result.aircraft.simulator == Simulator::Dcs
+            && result.bindings.as_ref().is_some_and(|b| {
+                b.matches("F-15C") && *b == aircraft_bindings::legacy_f15c()
+            })
+        {
+            result.bindings = Some(aircraft_bindings::f15c());
+        }
+        if result.aircraft.simulator == Simulator::Dcs
+            && result.bindings.as_ref().is_some_and(|b| {
+                b.matches(aircraft_bindings::F5_FULL)
+                    && *b == aircraft_bindings::dcs_standard(aircraft_bindings::F5_FULL)
+            })
+        {
+            // Existing scan-generated F-5E profiles gain cockpit readings
+            // while keeping their saved display settings and revision.
+            result.bindings = Some(aircraft_bindings::f5());
+        }
         result.validate()?;
         result.profile_uuid = Uuid::parse(&result.profile_uuid).unwrap().to_string();
         Ok(result)
     }
     pub fn live(&self) -> Result<instrument_core::gauge_profile::Profile, ValidationError> {
         self.validate()?;
-        if self.aircraft.simulator!=Simulator::Msfs2020 {return Err(invalid("Live profile delivery currently supports MSFS 2020 only."));}
+        if self.aircraft.simulator==Simulator::Msfs2024 {return Err(invalid("Live profile delivery supports MSFS 2020 and DCS World; MSFS 2024 remains unavailable."));}
         let p=instrument_core::gauge_profile::Profile {id:Uuid::parse(&self.profile_uuid).unwrap(),revision:self.revision,
             airspeed_max:self.gauges.airspeed.full_scale_kias,linear:self.gauges.airspeed.scale==AirspeedScale::Linear,
             limits:self.gauges.airspeed.limits.map(|l|[l.vs0,l.vs1,l.vfe,l.vno,l.vne]),vsi_max:self.gauges.vertical_speed.full_scale_fpm};
@@ -265,7 +336,11 @@ impl Profile {
     }
     pub fn to_json(&self) -> Result<Vec<u8>, ValidationError> {
         self.validate()?;
-        let mut bytes = serde_json::to_vec_pretty(self).map_err(|e| invalid(&e.to_string()))?;
+        // Display-only records need no new schema features. Keep them readable
+        // by the previous app; binding profiles explicitly require schema 2.
+        let mut record=self.clone();
+        if record.bindings.is_none() {record.schema_version=1;}
+        let mut bytes = serde_json::to_vec_pretty(&record).map_err(|e| invalid(&e.to_string()))?;
         bytes.push(b'\n');
         Ok(bytes)
     }
@@ -302,10 +377,31 @@ fn text(value: &str, max: usize, name: &str, required: bool) -> Result<(), Valid
 #[cfg(test)]
 mod tests {
     #[test]
-    fn live_delivery_requires_a_saved_msfs2020_profile() {
+    fn legacy_display_profiles_migrate_without_inventing_data_bindings() {
+        let p=fixture();let mut json=serde_json::to_value(&p).unwrap();json["schema_version"]=1.into();
+        let migrated=Profile::from_json(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(migrated.schema_version,SCHEMA_VERSION);assert_eq!(migrated.gauges,p.gauges);assert!(migrated.bindings.is_none());
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&migrated.to_json().unwrap()).unwrap()["schema_version"],1);
+        json["bindings"]=serde_json::to_value(aircraft_bindings::f15c()).unwrap();
+        assert!(Profile::from_json(&serde_json::to_vec(&json).unwrap()).is_err());
+    }
+    #[test]
+    fn f15c_preset_saves_and_delivers_without_light_aircraft_speed_limits() {
+        let mut p=super::Profile::f15c(super::Uuid::v4([3;16]));
+        p.validate().unwrap();
+        p.revision=1;
+        assert_eq!(super::Profile::from_json(&p.to_json().unwrap()).unwrap(),p);
+        let live=p.live().unwrap();
+        assert_eq!(live.airspeed_max,1000);
+        assert_eq!(live.vsi_max,6000);
+        assert!(live.linear && live.limits.is_none());
+    }
+    #[test]
+    fn live_delivery_requires_a_saved_supported_simulator_profile() {
         let mut p=fixture();p.revision=0;assert!(p.live().is_err());
         p.revision=1;assert!(p.live().is_ok());
-        for simulator in [Simulator::Msfs2024,Simulator::Dcs] {p.aircraft.simulator=simulator;assert!(p.live().is_err());}
+        p.aircraft.simulator=Simulator::Dcs;assert!(p.live().is_ok());
+        p.aircraft.simulator=Simulator::Msfs2024;assert!(p.live().is_err());
     }
     use super::*;
     pub fn fixture() -> Profile {
@@ -330,7 +426,7 @@ mod tests {
             assert!(bad.validate().is_err());
         }
         let mut newer = p.clone();
-        newer.schema_version = 2;
+        newer.schema_version = SCHEMA_VERSION + 1;
         assert!(newer.validate().is_err());
         assert!(Profile::from_json(&vec![b' '; MAX_PROFILE_BYTES + 1]).is_err());
         let mut value = serde_json::to_value(p).unwrap();

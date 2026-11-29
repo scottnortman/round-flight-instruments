@@ -1,16 +1,22 @@
 """Package unchanged registry source archives and notices for the native test ZIP."""
+import argparse
 import json
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 
-target = Path(sys.argv[1]).resolve()
-roots = set(sys.argv[2].split(',')) if len(sys.argv) > 2 else {'instrument-connector', 'desktop-cli', 'instrument-tray'}
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument('target')
+parser.add_argument('roots', nargs='?', default='instrument-connector,desktop-cli,instrument-tray')
+parser.add_argument('--without-msfs', action='store_true', help='Package a build with no MSFS feature/runtime')
+args = parser.parse_args()
+target = Path(args.target).resolve()
+roots = set(args.roots.split(','))
 arguments = [
     'cargo', 'metadata', '--format-version', '1', '--locked',
     '--filter-platform', 'x86_64-pc-windows-msvc']
-if 'instrument-connector' in roots:
+if 'instrument-connector' in roots and not args.without_msfs:
     arguments += ['--features', 'instrument-connector/msfs']
 metadata = json.loads(subprocess.check_output(arguments))
 packages = {p['id']: p for p in metadata['packages']}

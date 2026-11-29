@@ -7,6 +7,9 @@
 #include <vector>
 #include <fstream>
 #include <cstdlib>
+#include <map>
+#include <string>
+static std::map<DWORD,std::vector<std::pair<std::string,std::string>>> definitions;
 static std::deque<std::vector<char>> packets;
 static std::vector<char> current;
 static int generation = 0, reads = 0;
@@ -45,7 +48,9 @@ API SimConnect_Open(HANDLE* handle, LPCSTR, HWND, DWORD, HANDLE, DWORD) {
     return S_OK;
 }
 API SimConnect_Close(HANDLE) { return S_OK; }
-API SimConnect_AddToDataDefinition(HANDLE, SIMCONNECT_DATA_DEFINITION_ID, const char*, const char*, SIMCONNECT_DATATYPE, float, DWORD) { return S_OK; }
+API SimConnect_AddToDataDefinition(HANDLE, SIMCONNECT_DATA_DEFINITION_ID id, const char* name, const char* unit, SIMCONNECT_DATATYPE, float, DWORD) {
+    definitions[id].emplace_back(name,unit?unit:"");return S_OK;
+}
 API SimConnect_SubscribeToSystemEvent(HANDLE, SIMCONNECT_CLIENT_EVENT_ID id, const char*) {
     if (id <= 2) {
         SIMCONNECT_RECV_EVENT e{}; e.uEventID = id; e.dwData = id == 1 ? 1 : 0;
@@ -57,15 +62,28 @@ API SimConnect_RequestSystemState(HANDLE, SIMCONNECT_DATA_REQUEST_ID id, const c
     SIMCONNECT_RECV_SYSTEM_STATE s{}; s.dwRequestID = id; s.dwInteger = 1;
     enqueue(s, SIMCONNECT_RECV_ID_SYSTEM_STATE); return S_OK;
 }
-API SimConnect_RequestDataOnSimObject(HANDLE, SIMCONNECT_DATA_REQUEST_ID id, SIMCONNECT_DATA_DEFINITION_ID, SIMCONNECT_OBJECT_ID, SIMCONNECT_PERIOD, SIMCONNECT_DATA_REQUEST_FLAG, DWORD, DWORD, DWORD) {
+API SimConnect_RequestDataOnSimObject(HANDLE, SIMCONNECT_DATA_REQUEST_ID id, SIMCONNECT_DATA_DEFINITION_ID definition, SIMCONNECT_OBJECT_ID, SIMCONNECT_PERIOD, SIMCONNECT_DATA_REQUEST_FLAG, DWORD, DWORD, DWORD) {
+    if (definition==0x7fff0001) {
+        std::vector<char> bytes(168);auto p=reinterpret_cast<SIMCONNECT_RECV_SIMOBJECT_DATA*>(bytes.data());
+        p->dwSize=168;p->dwVersion=1;p->dwID=SIMCONNECT_RECV_ID_SIMOBJECT_DATA;
+        p->dwRequestID=id;p->dwObjectID=generation;p->dwDefineID=definition;p->dwDefineCount=1;p->dwentrynumber=1;p->dwoutof=1;
+        const char title[]="MSFS fixture aircraft";std::memcpy(bytes.data()+40,title,sizeof(title));packets.push_back(bytes);return S_OK;
+    }
     if (!malformed && generation == 1 && ++reads == 20) crash();
-    std::vector<char> bytes(168);
+    const auto& variables=definitions[definition];const DWORD count=static_cast<DWORD>(variables.size());
+    std::vector<char> bytes(40+count*sizeof(double));
     auto p = reinterpret_cast<SIMCONNECT_RECV_SIMOBJECT_DATA*>(bytes.data());
-    p->dwSize = 168; p->dwVersion = 1; p->dwID = SIMCONNECT_RECV_ID_SIMOBJECT_DATA;
-    p->dwRequestID = id; p->dwObjectID = generation; p->dwDefineID = 2;
-    p->dwDefineCount = malformed ? 15 : 16; p->dwentrynumber = 1; p->dwoutof = 1;
-    const double values[] = {generation == 1 ? 4520. : 12000., 4500., generation == 1 ? 29.92 : 29.80, 0., -5., -20., 0., 120., 0., 270., 0., 500., 0., 3., 0., 0.};
-    std::memcpy(bytes.data() + 40, values, sizeof(values));
+    p->dwSize = static_cast<DWORD>(bytes.size()); p->dwVersion = 1; p->dwID = SIMCONNECT_RECV_ID_SIMOBJECT_DATA;
+    p->dwRequestID = id; p->dwObjectID = generation; p->dwDefineID = definition;
+    p->dwDefineCount = malformed ? count-1 : count; p->dwentrynumber = 1; p->dwoutof = 1;
+    const std::map<std::string,double> values={{"INDICATED ALTITUDE",generation==1?4520.:12000.},{"PRESSURE ALTITUDE",4500.},
+        {"KOHLSMAN SETTING HG:1",generation==1?29.92:29.80},{"ATTITUDE INDICATOR PITCH DEGREES",-5.},
+        {"ATTITUDE INDICATOR BANK DEGREES",-20.},{"AIRSPEED INDICATED",120.},{"PLANE HEADING DEGREES MAGNETIC",270.},
+        {"VERTICAL SPEED",500.},{"TURN INDICATOR RATE",3.},{"L:FIXTURE_IAS",420.5}};
+    for (DWORD i=0;i<count;++i) {
+        const auto found=values.find(variables[i].first);const double value=found==values.end()?0.:found->second;
+        std::memcpy(bytes.data()+40+i*sizeof(double),&value,sizeof(value));
+    }
     packets.push_back(bytes); return S_OK;
 }
 API SimConnect_GetNextDispatch(HANDLE, SIMCONNECT_RECV** data, DWORD* bytes) {

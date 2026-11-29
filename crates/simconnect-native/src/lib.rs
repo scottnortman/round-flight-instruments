@@ -14,7 +14,9 @@ pub struct Event {
 #[cfg(all(windows, feature = "sdk"))]
 mod native {
     use super::Event;
-    use std::{ffi::c_void, io, os::windows::ffi::OsStrExt, path::Path, ptr::NonNull};
+    use std::{ffi::{c_void,CString}, io, os::windows::ffi::OsStrExt, path::Path, ptr::NonNull};
+    #[repr(C)]
+    struct Definition {name:*const std::ffi::c_char,unit:*const std::ffi::c_char}
     unsafe extern "C" {
         fn rfi_sc_open(path: *const u16, stage: *mut u32, error: *mut u32) -> *mut c_void;
         fn rfi_sc_close(client: *mut c_void);
@@ -22,6 +24,7 @@ mod native {
         fn rfi_sc_poll(client: *mut c_void, event: *mut Event) -> i32;
         fn rfi_sc_set_baro(client: *mut c_void, pressure16: u32, expires_ms: u64) -> i32;
         fn rfi_sc_uptime_ms() -> u64;
+        fn rfi_sc_configure(client:*mut c_void,variables:*const Definition,count:u32)->i32;
     }
     pub fn uptime_ms() -> u64 {
         // SAFETY: pure Windows boot-relative clock, no pointer arguments.
@@ -31,6 +34,18 @@ mod native {
         handle: NonNull<c_void>,
     }
     impl Connection {
+        pub fn configure(&mut self,variables:&[(String,String)])->io::Result<()> {
+            if variables.is_empty() || variables.len()>16 || variables.iter().any(|(n,u)|n.is_empty() || n.len()>160 || u.is_empty() || u.len()>64 || !n.is_ascii() || !u.is_ascii() || n.chars().chain(u.chars()).any(char::is_control)) {
+                return Err(io::Error::other("Invalid bounded SimConnect variable definition."));
+            }
+            let strings=variables.iter().map(|(n,u)|Ok((CString::new(n.as_str())?,CString::new(u.as_str())?)))
+                .collect::<Result<Vec<_>,std::ffi::NulError>>().map_err(io::Error::other)?;
+            let definitions=strings.iter().map(|(n,u)|Definition{name:n.as_ptr(),unit:u.as_ptr()}).collect::<Vec<_>>();
+            // SAFETY: strings and repr(C) definitions stay alive for the synchronous
+            // SDK call; this connection is exclusive and the count is bounded.
+            let hr=unsafe{rfi_sc_configure(self.handle.as_ptr(),definitions.as_ptr(),definitions.len() as u32)};
+            if hr<0 {Err(io::Error::other(format!("SimConnect profile definition failed: 0x{hr:08X}")))} else {Ok(())}
+        }
         pub fn set_baro(&mut self, pressure16: u32) -> io::Result<()> {
             self.set_baro_before(pressure16, uptime_ms().saturating_add(250))
         }
@@ -114,6 +129,7 @@ mod tests {
     unsafe extern "C" {
         fn rfi_sc_decoder_test() -> u32;
         fn rfi_sc_open_metadata_test() -> u32;
+        fn rfi_sc_profile_decoder_test() -> u32;
         fn rfi_sc_decode_fixture(
             input: *const u8,
             size: u32,
@@ -140,6 +156,11 @@ mod tests {
         assert_eq!(out.code, 1); // Resolved aircraft object; not USER selector 0.
         assert!((out.values[0] - 12.068822).abs() < 0.000001);
         assert!((out.values[2] - 29.921343).abs() < 0.000001);
+    }
+    #[test]
+    fn profile_title_and_variable_length_payloads_use_the_actual_native_decoder() {
+        // SAFETY: bounded local native packet fixtures, with no simulator or IO.
+        assert_eq!(unsafe{rfi_sc_profile_decoder_test()},0);
     }
     fn captured(hex: &str, definition: u32) -> (i32, super::Event) {
         let hex = hex.trim();

@@ -14,7 +14,7 @@
 AppId=RoundFlightInstruments
 AppName=Round Instruments
 AppVersion={#InstallerVersion}
-AppVerName=Round Instruments {#ReleaseVersion} MSFS test release
+AppVerName=Round Instruments {#ReleaseVersion} MSFS and DCS test release
 AppPublisher=Round Flight Instruments contributors
 DefaultDirName={localappdata}\Programs\Round Instruments
 DefaultGroupName=Round Instruments
@@ -37,7 +37,8 @@ Name: startup; Description: "Start Round Instruments when I sign in"; Flags: che
 Source: "{#PackageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 [Icons]
 Name: "{group}\Round Instruments"; Filename: "{app}\instrument-tray.exe"
-Name: "{group}\MSFS test instructions"; Filename: "{app}\START-HERE.txt"
+Name: "{group}\Setup instructions"; Filename: "{app}\START-HERE.txt"
+Name: "{group}\DCS hardware setup"; Filename: "{app}\DCS-HARDWARE-SETUP.txt"
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "RoundFlightInstruments"; ValueData: """{app}\instrument-tray.exe"""; Tasks: startup; Flags: uninsdeletevalue
 [Run]

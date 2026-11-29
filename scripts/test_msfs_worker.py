@@ -39,18 +39,27 @@ class WorkerRecovery(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def run_connector(self, malformed=False, multi=False):
-        case = self.root / ('malformed' if malformed else 'multi' if multi else 'crash')
+    def run_connector(self, malformed=False, multi=False, custom=False):
+        case = self.root / ('custom' if custom else 'malformed' if malformed else 'multi' if multi else 'crash')
         case.mkdir()
         env = os.environ.copy()
         env['RFI_FIXTURE_STATE'] = str(case / 'opens.txt')
         env.pop('RFI_FIXTURE_MALFORMED', None)
         if malformed:
             env['RFI_FIXTURE_MALFORMED'] = '1'
+        extra=[]
+        if custom:
+            profile=json.loads((ROOT/'profiles/msfs-standard-template.json').read_text())
+            profile['name']='MSFS profile-only fixture'
+            profile['bindings']={'identifiers':['MSFS fixture aircraft'],'sources':[{'reader':{'kind':'sim_var','name':'L:FIXTURE_IAS','unit':'number'}}],
+                'mappings':[{'quantity':'indicated_airspeed_kt','operation':{'kind':'linear','input':0,'factor':1,'offset':0}}],
+                'reference':'OFFLINE FIXTURE: tests dynamic SimConnect definitions, never distributed as a simulator runtime'}
+            profiles=case/'profiles';profiles.mkdir();(profiles/(profile['profile_uuid']+'.json')).write_text(json.dumps(profile))
+            extra=['--profiles',str(profiles)]
         result = subprocess.run([str(BIN / 'instrument-connector.exe'), 'run',
                                  '--desktop', str(BIN / 'desktop-cli.exe'), '--msfs',
                                  '--dll', str(self.dll), '--duration', '7',
-                                 '--writeback', '--log-dir', str(case / 'logs')] + (['--sixpack','--app-status'] if multi else []),
+                                 '--writeback', '--log-dir', str(case / 'logs')] + (['--sixpack','--app-status'] if multi else []) + extra,
                                 env=env, text=True, capture_output=True, timeout=25)
         folder = next((case / 'logs').iterdir())
         self.assertTrue((folder / 'summary.json').exists(),
@@ -112,6 +121,18 @@ class WorkerRecovery(unittest.TestCase):
             self.assertEqual(float(fields[6]), 120.)
             self.assertEqual(float(fields[7]), 270.)
         self.assertIn('STATUS ', result.stdout)
+
+    def test_imported_msfs_lvar_profile_uses_dynamic_definition_before_fresh_data(self):
+        result,report,records,opens=self.run_connector(multi=True,custom=True)
+        self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+        self.assertEqual(opens,3);self.assertEqual(report['sessions'],2)
+        self.assertIn('"name":"MSFS profile-only fixture"',result.stdout)
+        frames=[r['frame'].split() for r in records if 'frame' in r]
+        running=[f for f in frames if f[4]=='running'];self.assertGreater(len(running),20)
+        for frame in running:
+            fields={int(v.split(':')[0]):v.split(':')[3] for v in frame[5:-1]}
+            self.assertEqual(fields,{6:'420.50000'})
+        self.assertEqual(frames[-1][4],'disconnected')
 
 
 if __name__ == '__main__':

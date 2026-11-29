@@ -97,13 +97,29 @@ pub fn draw<T: Target>(target: &mut T, s: Snapshot) {
     let mut c = Canvas::new(target);
     c.polygon(&[(229., 86.), (251., 86.), (240., 101.)], YELLOW);
     c.text(240., 70., 12., s.source_label, WHITE);
+    if let Some(reading) = s.mach {
+        let mut text = Text::new();
+        if let Some(mach) = crate::airspeed::mach_value(reading) {
+            let _ = write!(text,"M {mach:.2}");
+        } else { let _ = text.write_str("M ---"); }
+        c.text(78.,128.,12.,text.str(),if crate::airspeed::mach_value(reading).is_some(){WHITE}else{RED});
+    }
     tape(&mut c, false, s.airspeed_model().ias_kt);
     tape(&mut c, true, s.model().indicated_ft);
     draw_turn(&mut c, s);
     draw_heading(&mut c, s.heading_model().magnetic_deg);
     draw_vsi(&mut c, s.vsi_model());
     let mut qnh = Text::new();
-    if s.baro_inhg.is_finite() && (28.1..=31.).contains(&s.baro_inhg) {
+    if s.atmosphere_reference.is_some() {
+        let altitude = if s.altitude_is_msl { "MSL" } else { "EST" };
+        if let Some(pressure) = s.atmosphere_inhg() {
+            let _ = write!(qnh, "{altitude}/REF {pressure:.2}HG");
+        } else {
+            let _ = write!(qnh, "{altitude}/REF --.--HG");
+        }
+    } else if s.altitude_is_msl {
+        let _ = qnh.write_str("ALTITUDE MSL / FT");
+    } else if s.baro_inhg.is_finite() && (28.1..=31.).contains(&s.baro_inhg) {
         let _ = write!(qnh, "QNH {:.2} INHG", s.baro_inhg);
     } else {
         let _ = qnh.write_str("QNH --.-- INHG");

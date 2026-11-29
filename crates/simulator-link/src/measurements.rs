@@ -12,6 +12,7 @@ pub enum Unit {
     FeetPerMinute,
     DegreesPerSecond,
     Normalized,
+    Dimensionless,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quantity {
@@ -28,10 +29,15 @@ pub enum Quantity {
     TrueHeadingDeg,
     TrueAirspeedKt,
     HeightAboveGroundFt,
+    MachNumber,
+    /// Geometric altitude above sea level, never a cockpit pressure indication.
+    SeaLevelAltitudeFt,
+    /// Simulator atmosphere reference pressure, distinct from the cockpit setting.
+    AtmosphereReferenceInHg,
 }
 impl Quantity {
     /// Stable wire IDs. Append new quantities; never renumber existing ones.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 16] = [
         Self::IndicatedAltitudeFt,
         Self::PressureAltitudeFt,
         Self::BarometerInHg,
@@ -45,6 +51,9 @@ impl Quantity {
         Self::TrueHeadingDeg,
         Self::TrueAirspeedKt,
         Self::HeightAboveGroundFt,
+        Self::MachNumber,
+        Self::SeaLevelAltitudeFt,
+        Self::AtmosphereReferenceInHg,
     ];
     pub fn wire_id(self) -> u8 {
         Self::ALL.iter().position(|q| *q == self).unwrap() as u8 + 1
@@ -57,13 +66,14 @@ impl Quantity {
     pub const fn unit(self) -> Unit {
         use Quantity::*;
         match self {
-            IndicatedAltitudeFt | PressureAltitudeFt | HeightAboveGroundFt => Unit::Feet,
-            BarometerInHg => Unit::InHg,
+            IndicatedAltitudeFt | PressureAltitudeFt | HeightAboveGroundFt | SeaLevelAltitudeFt => Unit::Feet,
+            BarometerInHg | AtmosphereReferenceInHg => Unit::InHg,
             PitchDeg | RollDeg | MagneticHeadingDeg | TrueHeadingDeg => Unit::Degrees,
             IndicatedAirspeedKt | TrueAirspeedKt => Unit::Knots,
             VerticalSpeedFpm => Unit::FeetPerMinute,
             TurnRateDps => Unit::DegreesPerSecond,
             SlipBall => Unit::Normalized,
+            MachNumber => Unit::Dimensionless,
         }
     }
     pub const fn stale_after_ms(self) -> u32 {
@@ -74,7 +84,7 @@ impl Quantity {
             // Local/IMU policies live in instrument-core and are unchanged.
             PitchDeg | RollDeg | TurnRateDps | SlipBall => 200,
             MagneticHeadingDeg | TrueHeadingDeg | IndicatedAirspeedKt | TrueAirspeedKt
-            | VerticalSpeedFpm => 500,
+            | VerticalSpeedFpm | MachNumber => 500,
             _ => 1000,
         }
     }
@@ -84,9 +94,9 @@ impl Quantity {
             return false;
         }
         match self {
-            IndicatedAltitudeFt | PressureAltitudeFt => (-10000.0..=200000.0).contains(&v),
+            IndicatedAltitudeFt | PressureAltitudeFt | SeaLevelAltitudeFt => (-10000.0..=200000.0).contains(&v),
             HeightAboveGroundFt => (-1000.0..=200000.0).contains(&v),
-            BarometerInHg => (20.0..=35.0).contains(&v),
+            BarometerInHg | AtmosphereReferenceInHg => (20.0..=35.0).contains(&v),
             PitchDeg => (-90.0..=90.0).contains(&v),
             RollDeg => (-180.0..=180.0).contains(&v),
             MagneticHeadingDeg | TrueHeadingDeg => (0.0..360.0).contains(&v),
@@ -94,6 +104,7 @@ impl Quantity {
             VerticalSpeedFpm => (-100000.0..=100000.0).contains(&v),
             TurnRateDps => (-1000.0..=1000.0).contains(&v),
             SlipBall => (-1.0..=1.0).contains(&v),
+            MachNumber => (0.0..=10.0).contains(&v),
         }
     }
 }

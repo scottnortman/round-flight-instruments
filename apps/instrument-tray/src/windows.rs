@@ -1,6 +1,6 @@
 //! Small Win32 shell. Unsafe calls are confined here; telemetry stays in Rust's
 //! separately supervised connector process and never runs on the window thread.
-use crate::supervisor::Supervisor;
+use crate::supervisor::{Source, Supervisor};
 use std::{
     cell::RefCell,
     io,
@@ -137,7 +137,7 @@ fn with_supervisor<T>(action: impl FnOnce(&mut Supervisor) -> T) -> T {
 unsafe fn menu(hwnd: HWND) {
     // Never retain a RefCell borrow across a modal Win32 call: its nested
     // message loop must keep servicing the supervisor's recovery timer.
-    let (connect, writeback) = with_supervisor(|s| (s.settings.connect, s.settings.writeback));
+    let (connect, writeback, source) = with_supervisor(|s| (s.settings.connect, s.settings.writeback, s.settings.source));
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
@@ -145,16 +145,21 @@ unsafe fn menu(hwnd: HWND) {
     for (id, label, checked) in [
         (1, "Status", false),
         (2, "Connect automatically", connect),
-        (3, "Read-only (disable all aircraft controls)", !writeback),
+        (3, "Read-only (DCS always read-only)", source == Source::Dcs || !writeback),
         (4, "Start with Windows", startup_enabled()),
         (5, "Choose SimConnect runtime...", false),
         (6, "Open diagnostics folder", false),
         (7, "Export diagnostics...", false),
         (8, "Aircraft profiles…", false),
+        (10, "Simulator: MSFS 2020", source == Source::Msfs2020),
+        (11, "Simulator: DCS World", source == Source::Dcs),
+        (12, "Set up DCS export... (close DCS first)", false),
+        (13, "DCS hardware setup instructions", false),
     ] {
         AppendMenuW(
             menu,
-            MF_STRING | if checked { MF_CHECKED } else { 0 },
+            MF_STRING | if checked { MF_CHECKED } else { 0 }
+                | if source == Source::Dcs && (id == 3 || id == 5) { MF_GRAYED } else { 0 },
             id,
             wide(label).as_ptr(),
         );
@@ -205,6 +210,7 @@ unsafe fn menu(hwnd: HWND) {
             s.save()
         }),
         3 => with_supervisor(|s| {
+            if s.settings.source == Source::Dcs { return Ok(()); }
             s.settings.writeback = !s.settings.writeback;
             s.restart();
             s.save()
@@ -237,11 +243,28 @@ unsafe fn menu(hwnd: HWND) {
             Err(e) => Err(e),
         },
         8 => {
-            let root=with_supervisor(|s|s.root.join("profiles"));
-            crate::profile_window::open(root,hwnd,false).map(|_|())
+            let (root, scan) = with_supervisor(|s| (s.root.join("profiles"), crate::aircraft_scan::Scan {
+                simulator: s.settings.source.simulator(),
+                dcs_saved_games: s.settings.dcs_saved_games.clone(),
+            }));
+            crate::profile_window::open(root, hwnd, false, Some(scan)).map(|_| ())
         }
         9 => {
             DestroyWindow(hwnd);
+            Ok(())
+        }
+        10 => with_supervisor(|s| s.select_source(Source::Msfs2020)),
+        11 => with_supervisor(|s| s.select_source(Source::Dcs)),
+        12 => {
+            match crate::profile_window::choose_folder(hwnd, "Select your DCS Saved Games folder (DCS or DCS.openbeta), not the game installation") {
+                Ok(Some(path)) => with_supervisor(|s| s.install_dcs_export(path)),
+                Ok(None) => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        13 => {
+            let path = with_supervisor(|s| s.bin.join("DCS-HARDWARE-SETUP.txt"));
+            ShellExecuteW(hwnd,wide("open").as_ptr(),wide(&path.to_string_lossy()).as_ptr(),null(),null(),SW_SHOWNORMAL);
             Ok(())
         }
         n if (100..132).contains(&n) => {
@@ -383,7 +406,7 @@ pub fn run() {
         notify(hwnd, NIM_ADD);
         SetTimer(hwnd, 1, 500, None);
         if first {
-            message(hwnd, "Round Instruments is running in the notification area near the clock.\r\n\r\nClick its icon (possibly under hidden icons) and select Use COM... for your Waveshare UART device. Bundled SimConnect runtimes are selected automatically; Status shows the actual connected simulator build.\r\n\r\nThe setup guide is in Start > Round Instruments. Startup and connection settings are in the tray menu.");
+            message(hwnd, "Round Instruments is running near the clock (possibly under hidden icons).\r\n\r\nSelect your simulator from the tray menu. For DCS, close DCS and choose Set up DCS export, then follow DCS hardware setup instructions in the same menu.\r\n\r\nYour existing USB enrollment is retained. For a new board, turn Connect automatically off, wait for the connection to stop, choose Use COM..., then enable Connect automatically. Turn DEMO off on the board for live readings.");
         }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {

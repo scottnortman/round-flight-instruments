@@ -1,6 +1,7 @@
 //! Host-side provider boundary. Simulator SDKs stay behind this interface.
 #![forbid(unsafe_code)]
 pub mod msfs;
+pub mod dcs;
 use simulator_link::measurements::{Key, Measurement, Measurements, Quantity, Value};
 use simulator_link::{Datum, Frame, Lifecycle, Provider};
 use std::{io, io::BufRead};
@@ -67,6 +68,8 @@ pub enum RecoveryReason {
 /// Polling must return only a newly acquired observation. None never refreshes
 /// a previous sample. Aircraft changes require a new bridge/board session.
 pub trait SimulatorProvider {
+    /// Exact current aircraft identity, scoped to this provider session.
+    fn aircraft_identity(&self) -> Option<&str> { None }
     /// Host dispatch deadline survives queueing and scheduling pauses.
     fn control_before(
         &mut self,
@@ -110,6 +113,9 @@ pub const SIX_PACK_READINGS: &[Key] = &[
     Key::primary(Quantity::VerticalSpeedFpm),
     Key::primary(Quantity::TurnRateDps),
     Key::primary(Quantity::SlipBall),
+    Key::primary(Quantity::MachNumber),
+    Key::primary(Quantity::SeaLevelAltitudeFt),
+    Key::primary(Quantity::AtmosphereReferenceInHg),
 ];
 
 const READ_ONLY: Capabilities<'static> = Capabilities {

@@ -219,7 +219,7 @@ pub(crate) fn background<T: Target>(target: &mut T, demo_limits: bool) {
         if demo_limits {
             "C172S DEMO"
         } else {
-            "LIMITS NOT SET"
+            "INDICATED"
         },
         rgb(175, 185, 192),
     );
@@ -275,6 +275,26 @@ pub(crate) fn draw<T: Target>(target: &mut T, m: Airspeed, source: &str) {
     }
 }
 
+pub fn mach_value(reading: Reading) -> Option<f32> {
+    reading.value.filter(|v| reading.quality == Quality::Valid
+        && reading.age_ms.is_some_and(|age| age < 500)
+        && Quantity::MachNumber.accepts(*v as f64))
+}
+pub(crate) fn draw_mach<T: Target>(target: &mut T, reading: Option<Reading>) {
+    let Some(reading) = reading else { return; };
+    let mut text = crate::render::Text::new();
+    let color = if let Some(mach) = mach_value(reading) {
+        let _ = write!(text, "MACH {mach:.2}");
+        MARK
+    } else {
+        let _ = text.write_str("MACH ---");
+        RED
+    };
+    let mut c = Canvas::new(target);
+    c.rect(151., 252., 178., 30., FACE);
+    c.text_on(240., 275., 24., text.str(), (color, FACE));
+}
+
 /// Static profile-editor artwork; the running firmware retains its existing cache path.
 pub(crate) fn preview_background<T:Target>(target:&mut T,profile:Profile<'_>) {
     let mut c=Canvas::new(target);c.circle(240.,240.,228.,FACE);
@@ -293,7 +313,7 @@ pub(crate) fn preview_background<T:Target>(target:&mut T,profile:Profile<'_>) {
             c.text(x,y+10.,28.,text.str(),MARK);}
     }
     c.text(240.,175.,23.,"AIRSPEED",MARK);c.text(240.,305.,26.,"KNOTS",MARK);
-    c.text(240.,355.,15.,if profile.limits().is_some(){"PROFILE LIMITS"}else{"LIMITS NOT SET"},rgb(175,185,192));
+    c.text(240.,355.,15.,if profile.limits().is_some(){"PROFILE LIMITS"}else{"INDICATED"},rgb(175,185,192));
 }
 
 #[cfg(test)]

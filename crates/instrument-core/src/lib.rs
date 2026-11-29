@@ -438,6 +438,16 @@ impl App {
             }
         })
     }
+    /// Optional extended T2 data, with the same faults and acquisition ages as
+    /// the original gauges. Absence is distinct from an explicit missing value.
+    pub fn external_quantity(&self, quantity: simulator_link::measurements::Quantity, now: u64) -> Option<Reading> {
+        use simulator_link::measurements::Quantity::{PressureAltitudeFt, SeaLevelAltitudeFt};
+        let field = matches!(quantity, PressureAltitudeFt | SeaLevelAltitudeFt)
+            .then_some(Field::PressureAltitudeFt);
+        self.external.as_ref().filter(|e| e.multi_profile)
+            .map(|e| e.read_quantity(now, self.external_fault(field), quantity))
+            .filter(|r| r.age_ms.is_some())
+    }
     pub fn takeoff(&self) -> takeoff::Takeoff {
         self.takeoff
     }

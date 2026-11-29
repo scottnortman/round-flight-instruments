@@ -1,6 +1,6 @@
 [package]
 name = "instrument-connector"
-version = "0.2.0-test.13"
+version = "0.2.0-test.20"
 edition = "2021"
 license = "Apache-2.0"
 

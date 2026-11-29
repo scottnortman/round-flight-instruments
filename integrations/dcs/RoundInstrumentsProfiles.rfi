@@ -1,0 +1,6 @@
+RFI_BINDINGS1
+P1 462d313543 f13fd98f 10 pitch bank ias magnetic_heading vsi msl mach slip true_heading atmosphere_pressure
+P1 46412d3138435f686f726e6574 b4168f33 12 pitch bank ias magnetic_heading vsi a:0:220 a:0:219 a:0:218 a:0:223 a:0:222 a:0:221 a:0:207
+P1 462d35452d33 5e9d5c79 16 pitch bank ias magnetic_heading vsi msl mach slip true_heading a:0:11 a:0:520 a:0:10 a:0:56 a:0:57 a:0:58 a:0:59
+P1 462d35452d335f4643 4046c73e 10 pitch bank ias magnetic_heading vsi msl mach slip true_heading atmosphere_pressure
+P1 2a 67d0814f 10 pitch bank ias magnetic_heading vsi msl mach slip true_heading atmosphere_pressure

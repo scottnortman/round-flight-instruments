@@ -3,9 +3,19 @@
 version = 4
 
 [[package]]
+name = "aircraft-bindings"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "simulator-link",
+]
+
+[[package]]
 name = "aircraft-profiles"
 version = "0.1.0"
 dependencies = [
+ "aircraft-bindings",
  "instrument-core",
  "instrument-ui",
  "serde",
@@ -156,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "instrument-connector"
-version = "0.2.0-test.13"
+version = "0.2.0-test.20"
 dependencies = [
  "aircraft-profiles",
  "connector-runtime",
@@ -181,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "instrument-tray"
-version = "0.2.0-test.13"
+version = "0.2.0-test.20"
 dependencies = [
  "aircraft-profiles",
  "instrument-core",
@@ -379,6 +389,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 name = "sim-bridge"
 version = "0.1.0"
 dependencies = [
+ "aircraft-bindings",
  "simconnect-native",
  "simulator-link",
 ]
