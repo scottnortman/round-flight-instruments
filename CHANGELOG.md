@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.3.0] - 2026-11-28
+
+- Add read-only DCS World support alongside MSFS 2020, with exporter setup and
+  status in the Windows tray.
+- Automatically select gauge profiles from the live aircraft identity. Scan
+  installed aircraft and verify the active profile and scales in tray Status.
+- Show cockpit altitude and pressure on the full-fidelity F-5E and use
+  estimated pressure altitude and simulator reference pressure where applicable.
+- Smooth DCS heading-derived turn rate with a short elapsed-time average.
+- Distribute the exact Test.20 Windows installer and Test.18 board firmware.
+
 ## [0.2.0-test.20] - 2026-11-28 (local test build)
 
 - Average two adjacent heading intervals to steady the derived turn needle.

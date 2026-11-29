@@ -1,17 +1,15 @@
-# DCS integration: tray test.16
+# DCS integration
 
-Test.16 moves aircraft mappings to [data-binding profiles](AIRCRAFT-PROFILE-BINDINGS.md)
-and adds automatic matching. The generic exporter reloads its declarative reader
-manifest without Lua edits. Board firmware/rendering stay identical to test.15.
-For the next cockpit test use [test.16 instructions](HOST-TEST-16.md).
+Round Instruments v0.3.0 includes the Windows tray's read-only DCS connector
+and automatic aircraft profile selection. Start with the
+[release installation guide](releases/v0.3.0.md#installation) and check the
+live aircraft and board-confirmed profile in tray **Status**.
 
-Development branch: `feature/dcs-integration`, based on released `v0.2.0`.
-The released installer and firmware are unchanged. This is an experimental
-tray and native connector path. Test.14 adds an installer with DCS source
-selection and export setup. Test.15 adds a [Flaming Cliffs F-15C path](DCS-F15C-TEST.md):
-IAS/Mach, explicit geometric MSL altitude and derived heading turn rate.
-Mach/MSL need the J1 firmware update. Live cockpit qualification remains pending.
-Start with [DCS hardware setup](DCS-HARDWARE-SETUP.md) for the installed tray.
+Aircraft mappings use [data-binding profiles](AIRCRAFT-PROFILE-BINDINGS.md).
+The included exporter reloads its reader manifest as profiles change. The
+release bundle includes board firmware for the DCS Mach, MSL and atmospheric
+pressure readings. The sections below document the original Hornet qualification
+and exporter development.
 
 ## Initial scope
 

@@ -1,16 +1,13 @@
 # Round Flight Instruments
 
-**v0.2.0** packages the accepted eight-screen firmware and Windows app. The user
-confirmed both work as expected on November 18, 2026. The Windows app retains
-its tested **0.2.0-test.13** build identifier; binaries are promoted without
-recompilation. See [release notes and installation](docs/releases/v0.2.0.md)
-and [release verification](verification/RELEASE-v0.2.0.md).
+**v0.3.0** adds read-only DCS World support and automatic aircraft profiles
+alongside MSFS 2020. The Windows app retains the tested **0.2.0-test.20** build
+identifier. See the [release notes and installation guide](docs/releases/v0.3.0.md).
 
-Use manual **live aircraft-profile delivery**: save a profile, click
-**Use on connected board**, then check tray Status for board confirmation.
-The Combined VSI now matches the standalone left-zero orientation and scale.
-See [installation and tests](docs/MSFS-TEST-13.md) and
-[verification](verification/PROFILE-LIVE.md).
+The tray detects the aircraft in use, selects a matching gauge profile, and
+shows the board's confirmation in **Status**. You can scan installed aircraft
+and manage saved profiles in **Aircraft profiles**. See
+[aircraft profiles](docs/AIRCRAFT-PROFILE-BINDINGS.md).
 
 The menu includes **CALIBRATE**: guided upright LEVEL and FULL
 24-pose IMU calibration, explicit review/save, persistent coefficients, and
@@ -46,9 +43,8 @@ The user reported all tests working on November 4, 2026. See the
 [six-pack guide](docs/SIX-PACK.md), [verification](verification/SIX-PACK.md)
 and [flash/RAM budget](docs/MEMORY-BUDGET.md).
 
-Latest downloadable release: **[v0.2.0](https://github.com/scottnortman/round-flight-instruments/releases/tag/v0.2.0)**,
-with six standard faces, Combined and DEBUG, the test.13 Windows installer and
-the accepted November 9 firmware. Earlier prereleases remain available.
+Download **[v0.3.0](https://github.com/scottnortman/round-flight-instruments/releases/tag/v0.3.0)** for the
+Windows installer and board firmware with six standard faces, Combined and DEBUG.
 The rc.8 rapid local CLI-switching deadline limit is recorded in the
 [baseline verification](verification/SIX-PACK.md#open-inherited-limit-aggressive-local-cli-switching);
 rc.9 includes the bounded-hold fix above.
@@ -81,15 +77,13 @@ attitude bench testing. It is not an aircraft attitude reference.
 
 ## Get it running on your Waveshare
 
-Download the firmware ZIP, Windows installer and checksums from the
-**[v0.2.0 release](https://github.com/scottnortman/round-flight-instruments/releases/tag/v0.2.0)**,
-then follow the **[release installation guide](docs/releases/v0.2.0.md#installation)**.
+Download the Windows installer, firmware bundle and checksums from the
+**[v0.3.0 release](https://github.com/scottnortman/round-flight-instruments/releases/tag/v0.3.0)**,
+then follow the **[release installation guide](docs/releases/v0.3.0.md#installation)**.
 
-Use the board's **UART USB** connector. Python is needed only for backup/flashing;
-prebuilt firmware and the native tray app require no Rust toolchain. The Windows
-installer goes on the PC running MSFS 2020. It upgrades in place; no uninstall is
-needed. If you already use the tested test.13 app and November 9 firmware pair,
-no reinstall or reflash is needed; those exact binaries are preserved.
+Use the board's **UART USB** connector. The Windows installer upgrades the tray
+and connector in place on the PC running MSFS 2020 or DCS. Use Python for
+firmware flashing if you need the included board update.
 
 For standalone use, open the CLI at **921600 / 8N1 / no flow control**, local echo
 off, and enter `sim preset level`, then `sim takeoff 60`. Hold the center for
@@ -201,10 +195,9 @@ six instruments, enrolls the board by USB identity and recovers automatically
 from simulator, aircraft and USB changes. Its isolated SimConnect worker can be
 replaced without restarting the app. Simulator readings remain authoritative;
 only explicit Apply actions on Altimeter or Combined can write the barometer.
-Background gauges stay read-only. The published v0.2.0 installer supports MSFS
-2020. The Test.20 candidate adds read-only DCS support with [automatic aircraft
-profiles](docs/AIRCRAFT-PROFILE-BINDINGS.md). Follow the [Test.20 setup
-guide](docs/HOST-TEST-20.md) for installation and a cockpit check.
+Background gauges stay read-only. The [DCS exporter](docs/DCS-INTEGRATION.md)
+provides local read-only telemetry and selects profiles by live aircraft identity.
+See the [cockpit check](docs/HOST-TEST-20.md) for the released build.
 
 Use the [Windows host setup guide](docs/WINDOWS-DRIVER-SETUP.md) and
 [six-pack test checklist](docs/SIX-PACK.md). The older Python bridge and its
