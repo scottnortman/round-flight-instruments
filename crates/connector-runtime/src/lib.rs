@@ -11,6 +11,9 @@ use simulator_link::{
 use std::{io, time::Instant};
 
 pub trait DeviceLink {
+    /// False holds the first telemetry until identity/configuration is ready.
+    /// Firmware accepts display configuration only at sequence zero.
+    fn select_aircraft(&mut self,_identity:Option<&str>)->io::Result<bool> {Ok(true)}
     /// One bounded transaction; never retry an uncertain command. After a
     /// transport error, implementations must refuse further transactions.
     fn request(&mut self, command: &str) -> io::Result<String>;
@@ -18,6 +21,7 @@ pub trait DeviceLink {
     fn abandon(&mut self) {}
 }
 impl DeviceLink for Box<dyn DeviceLink> {
+    fn select_aircraft(&mut self,identity:Option<&str>)->io::Result<bool> {self.as_mut().select_aircraft(identity)}
     fn request(&mut self, command: &str) -> io::Result<String> {
         self.as_mut().request(command)
     }
@@ -99,6 +103,8 @@ pub struct Session<D: DeviceLink, C: Clock> {
     last_clock: u64,
     writeback: bool,
     multi: bool,
+    extended_data: bool,
+    atmosphere_data: bool,
     seen_control: u64,
     active_control: Option<(u64, u64)>, // request ID and pre-write telemetry sequence
     state: State,
@@ -198,10 +204,14 @@ impl<D: DeviceLink, C: Clock> Session<D, C> {
                 return Err(invalid("provider lacks enabled barometer capability"));
             }
         }
+        let mut extended_data = false;
+        let mut atmosphere_data = false;
         let handshake = (|| -> io::Result<(u64, u64)> {
             if multi {
                 let caps = device.request("protocol capabilities")?;
                 prefix(&caps, "OK capabilities ")?;
+                extended_data = caps.split_ascii_whitespace().any(|w| w == "jet_data=J1");
+                atmosphere_data = caps.split_ascii_whitespace().any(|w| w == "atmosphere_data=A1");
                 if !attribute(&caps, "protocols")?.split(',').any(|p| p == "T2")
                     || attribute(&caps, "active_only")? != "true"
                     || attribute(&caps, "control_claim")? != "true"
@@ -253,6 +263,8 @@ impl<D: DeviceLink, C: Clock> Session<D, C> {
             last_clock: now,
             writeback,
             multi,
+            extended_data,
+            atmosphere_data,
             seen_control: 0,
             active_control: None,
             state: State::Active,
@@ -265,6 +277,8 @@ impl<D: DeviceLink, C: Clock> Session<D, C> {
     pub fn statistics(&self) -> Statistics {
         self.stats
     }
+    pub fn supports_jet_data(&self) -> bool { self.extended_data }
+    pub fn aircraft_identity(&self)->Option<&str> {self.provider.aircraft_identity()}
     pub fn recovery_reason(&self) -> Option<RecoveryReason> {
         if self.state == State::Disconnected {
             self.provider.recovery_reason()
@@ -394,6 +408,14 @@ impl<D: DeviceLink, C: Clock> Session<D, C> {
                 .ok_or_else(|| invalid("future observation"))?;
             let mut measurements = Measurements::new();
             for mut item in observation.measurements.iter().copied() {
+                // Original T2 firmware rejects unknown quantity IDs atomically.
+                // Keep its working gauges alive until the explicit J1 update.
+                let supported = match item.key.quantity {
+                    Quantity::AtmosphereReferenceInHg => self.atmosphere_data,
+                    Quantity::MachNumber | Quantity::SeaLevelAltitudeFt => self.extended_data,
+                    _ => true,
+                };
+                if !supported { continue; }
                 item.age_ms = item
                     .age_ms
                     .saturating_add(age.saturating_add(1).min(u32::MAX as u64) as u32);
@@ -471,6 +493,10 @@ impl<D: DeviceLink, C: Clock> Session<D, C> {
         let mut tick = Tick::default();
         let now = self.now()?;
         if let Some(observation) = self.provider.poll(now) {
+            if observation.state!=Lifecycle::Disconnected && !self.device.select_aircraft(self.provider.aircraft_identity())? {
+                if self.now()?.saturating_sub(self.last_ack)>=100 {self.refresh()?;}
+                return Ok(tick);
+            }
             let advertised = self.send(observation, &mut tick)?;
             if self.state == State::Disconnected {
                 return Ok(tick);

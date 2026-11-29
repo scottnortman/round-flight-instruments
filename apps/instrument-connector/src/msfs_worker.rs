@@ -21,6 +21,7 @@ const QUEUE: usize = 128;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Configure { variables: Vec<(String,String)> },
     Read { id: u32, heartbeat: bool },
     Baro { pressure16: u32, expires_ms: u64 },
 }
@@ -28,6 +29,7 @@ enum Request {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Message {
     Ready,
+    Configured,
     Event {
         event: u32,
         request: u32,
@@ -98,6 +100,7 @@ pub struct Connection {
     child: Child,
     input: Option<ChildStdin>,
     messages: Inbox<Message>,
+    pending_events: std::collections::VecDeque<Message>,
 }
 impl Connection {
     pub fn open(dll: &Path) -> io::Result<Self> {
@@ -121,6 +124,7 @@ impl Connection {
             child,
             input,
             messages,
+            pending_events:Default::default(),
         };
         match connection.messages.rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(Message::Ready)) => Ok(connection),
@@ -159,6 +163,18 @@ impl Connection {
     }
 }
 impl Api for Connection {
+    fn configure(&mut self,variables:&[(String,String)])->io::Result<()> {
+        self.send(Request::Configure{variables:variables.to_vec()})?;
+        let deadline=std::time::Instant::now()+Duration::from_secs(2);
+        loop {
+            match self.messages.rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+                Ok(Ok(Message::Configured))=>return Ok(()),
+                Ok(Ok(event @ Message::Event{..})) if self.pending_events.len()<QUEUE=>self.pending_events.push_back(event),
+                Ok(Ok(Message::Error{message,..}))=>return Err(io::Error::other(message)),
+                _=>return Err(invalid("SimConnect profile configuration was not acknowledged.")),
+            }
+        }
+    }
     fn set_baro_before(&mut self, pressure16: u32, deadline: std::time::Instant) -> io::Result<()> {
         let boot = simconnect_native::uptime_ms();
         let remaining = deadline
@@ -198,7 +214,8 @@ impl Api for Connection {
                 self.loss_description("SimConnect worker exited"),
             ));
         }
-        match self.messages.rx.try_recv() {
+        let next=self.pending_events.pop_front().map_or_else(||self.messages.rx.try_recv(),|m|Ok(Ok(m)));
+        match next {
             Ok(Ok(Message::Event {
                 event,
                 request,
@@ -214,6 +231,7 @@ impl Api for Connection {
             }))),
             Ok(Ok(Message::Error { message, .. })) => Err(io::Error::other(message)),
             Ok(Ok(Message::Ready)) => Err(invalid("duplicate worker ready")),
+            Ok(Ok(Message::Configured)) => Err(invalid("unexpected worker configuration acknowledgement")),
             Ok(Err(e)) => Err(e),
             Err(TryRecvError::Empty) => Ok(None),
             Err(TryRecvError::Disconnected) => Err(io::Error::new(
@@ -261,6 +279,9 @@ fn worker(dll: &Path, out: &mut impl Write) -> io::Result<()> {
         }
         for _ in 0..8 {
             match requests.rx.try_recv() {
+                Ok(Ok(Request::Configure{variables}))=>{
+                    native.configure(&variables)?;write_message(out,&Message::Configured)?;
+                }
                 Ok(Ok(Request::Read { id, heartbeat })) => native.request(id, heartbeat)?,
                 Ok(Ok(Request::Baro {
                     pressure16,
@@ -301,6 +322,13 @@ mod tests {
         let mut command = Command::new("powershell.exe");
         command.args(["-NoProfile", "-NonInteractive", "-Command", script]);
         command
+    }
+    #[test]
+    fn profile_configuration_keeps_lifecycle_events_that_arrive_before_its_ack() {
+        let script=r#"[Console]::Out.WriteLine('{"kind":"ready"}'); [Console]::Out.Flush(); $r=[Console]::ReadLine()|ConvertFrom-Json; if ($r.kind -ne 'configure' -or $r.variables[0][0] -ne 'L:FIXTURE') {exit 1}; [Console]::Out.WriteLine('{"kind":"event","event":1,"request":0,"code":0,"detail":0,"bits":[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]}'); [Console]::Out.WriteLine('{"kind":"configured"}'); [Console]::Out.Flush(); [Console]::ReadLine()|Out-Null"#;
+        let mut c=Connection::spawn(&mut fixture(script)).unwrap();
+        c.configure(&[("L:FIXTURE".into(),"number".into())]).unwrap();
+        assert!(matches!(c.next().unwrap(),Some(Notice::Open)));
     }
     #[test]
     fn native_crash_is_contained_and_does_not_block_polling() {

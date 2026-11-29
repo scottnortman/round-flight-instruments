@@ -11,10 +11,17 @@ static NONCE: AtomicU64 = AtomicU64::new(0);
 pub struct Store {
     root: PathBuf,
 }
+pub enum Selection { Defaults, Automatic, Manual(Box<Profile>) }
 #[derive(Default)]
 pub struct Catalog {
     pub profiles: Vec<Profile>,
     pub issues: Vec<String>,
+}
+#[derive(Default)]
+pub struct DiscoveryResult {
+    pub added: usize,
+    pub existing: usize,
+    pub skipped: usize,
 }
 impl Store {
     pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
@@ -26,13 +33,18 @@ impl Store {
     }
     /// Explicit manual aircraft selection, independent of preview samples.
     pub fn active(&self) -> io::Result<Option<Profile>> {
+        Ok(match self.selection()? {Selection::Manual(p)=>Some(*p),_=>None})
+    }
+    pub fn selection(&self)->io::Result<Selection> {
         let _lock=self.lock()?;
         let path=self.root.join("active.selection");
-        if !path.exists(){return Ok(None);}
+        if !path.exists(){return Ok(Selection::Automatic);}
         plain(&path)?;
         let mut value=String::new();File::open(path)?.take(38).read_to_string(&mut value)?;
+        if value.trim()=="auto" {return Ok(Selection::Automatic);}
+        if value.trim()=="defaults" {return Ok(Selection::Defaults);}
         let profile=read_profile(&self.path(value.trim())?)?;
-        profile.live()?;Ok(Some(profile))
+        profile.live()?;Ok(Selection::Manual(Box::new(profile)))
     }
     pub fn set_active(&self, profile:&Profile) -> io::Result<()> {
         let _lock=self.lock()?;
@@ -41,8 +53,14 @@ impl Store {
         atomic_write(&self.root.join("active.selection"),format!("{}\n",profile.profile_uuid).as_bytes())
     }
     pub fn clear_active(&self)->io::Result<()> {
-        let _lock=self.lock()?;let p=self.root.join("active.selection");
-        if p.exists(){plain(&p)?;fs::remove_file(p)?;}Ok(())
+        let _lock=self.lock()?;
+        atomic_write(&self.root.join("active.selection"), b"defaults\n")
+    }
+    pub fn automatic(&self)->io::Result<bool> {
+        Ok(matches!(self.selection()?,Selection::Automatic))
+    }
+    pub fn set_automatic(&self)->io::Result<()> {
+        let _lock=self.lock()?;atomic_write(&self.root.join("active.selection"),b"auto\n")
     }
     pub fn root(&self) -> &Path {
         &self.root
@@ -91,6 +109,9 @@ impl Store {
     }
     pub fn list(&self) -> io::Result<Catalog> {
         let _lock = self.lock()?;
+        self.list_unlocked()
+    }
+    fn list_unlocked(&self) -> io::Result<Catalog> {
         let mut result = Catalog::default();
         let mut count = 0;
         for entry in fs::read_dir(&self.root)? {
@@ -124,6 +145,43 @@ impl Store {
                 .cmp(&b.name.to_lowercase())
                 .then(a.profile_uuid.cmp(&b.profile_uuid))
         });
+        Ok(result)
+    }
+    /// Add profiles for exact identities the user has not already configured.
+    pub fn add_discovered(&self, profiles: Vec<Profile>) -> io::Result<DiscoveryResult> {
+        let _lock = self.lock()?;
+        let mut catalog = self.list_unlocked()?;
+        let mut result = DiscoveryResult::default();
+        for mut profile in profiles {
+            profile.validate()?;
+            let simulator = profile.aircraft.simulator;
+            let Some(bindings) = &mut profile.bindings else { continue };
+            bindings.identifiers.retain(|id| !catalog.profiles.iter().any(|existing| {
+                existing.aircraft.simulator == simulator
+                    && existing.bindings.as_ref().is_some_and(|b| b.matches(id))
+            }));
+            if bindings.identifiers.is_empty() {
+                result.existing += 1;
+                continue;
+            }
+            if catalog.profiles.len() + catalog.issues.len() >= MAX_PROFILES {
+                result.skipped += 1;
+                continue;
+            }
+            // The display name follows the first title that this profile owns.
+            if simulator == crate::Simulator::Msfs2020 {
+                let title = &bindings.identifiers[0];
+                profile.name = title.chars().take(100).collect();
+            }
+            let path = self.path(&profile.profile_uuid)?;
+            if std::fs::symlink_metadata(&path).is_ok() {
+                return Err(io::Error::other("Generated profile UUID already exists. Rescan to continue."));
+            }
+            profile.revision = 1;
+            atomic_write(&path, &profile.to_json()?)?;
+            catalog.profiles.push(profile);
+            result.added += 1;
+        }
         Ok(result)
     }
     pub fn save(&self, draft: &Profile, expected: Option<&Profile>) -> io::Result<Profile> {

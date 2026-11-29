@@ -201,10 +201,10 @@ six instruments, enrolls the board by USB identity and recovers automatically
 from simulator, aircraft and USB changes. Its isolated SimConnect worker can be
 replaced without restarting the app. Simulator readings remain authoritative;
 only explicit Apply actions on Altimeter or Combined can write the barometer.
-Background gauges stay read-only. The user has tested MSFS 2020; other simulator
-versions and aircraft require qualification. An [experimental native DCS
-telemetry path](docs/DCS-INTEGRATION.md) is in development on this branch;
-the published v0.2.0 installer remains MSFS-only.
+Background gauges stay read-only. The published v0.2.0 installer supports MSFS
+2020. The Test.20 candidate adds read-only DCS support with [automatic aircraft
+profiles](docs/AIRCRAFT-PROFILE-BINDINGS.md). Follow the [Test.20 setup
+guide](docs/HOST-TEST-20.md) for installation and a cockpit check.
 
 Use the [Windows host setup guide](docs/WINDOWS-DRIVER-SETUP.md) and
 [six-pack test checklist](docs/SIX-PACK.md). The older Python bridge and its
@@ -225,7 +225,9 @@ independent of rendering. See [architecture](docs/DISPLAY.md) and
   [results and open limits](verification/SIX-PACK.md) distinguish the workloads.
 - Profiles support manual live selection; automatic aircraft matching,
   multi-device host management, an encoder, faster
-  communications and DCS support remain future work.
+  communications and DCS writeback remain future work. Test.14 provides DCS
+  read-only telemetry and manually selected display profiles; live Hornet
+  mappings still need simulator-PC comparison.
 - The high stationary gyro offset remains a hardware warning. Saved calibration
   corrects measured bias for bench fusion; independent FULL-24/dynamic accuracy,
   absolute yaw and gyro scale remain unqualified. [IMU limits](docs/IMU-CALIBRATION.md).

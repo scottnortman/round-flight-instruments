@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 mod config;
 mod logging;
+mod profiles;
 #[cfg(all(windows, feature = "msfs"))]
 mod msfs_worker;
 mod runner;
@@ -28,7 +29,11 @@ const HELP: &str = r#"Round Instruments native connector (development milestone)
   instrument-connector run --desktop PATH_TO_DESKTOP_CLI --replay FILE
   instrument-connector run --config device.json --dcs 127.0.0.1:7790 --sixpack
   instrument-connector run --desktop PATH_TO_DESKTOP_CLI --switch-demo
-Run options: --log-dir PATH (default logs), --duration SECONDS,
+  instrument-connector validate-profile --gauge-profile FILE
+Run options: --profiles DIR (automatic matching), --gauge-profile FILE (manual,
+             or an exact-aircraft preference when combined with --profiles),
+             --dcs-saved-games PATH (generic DCS binding data),
+             --log-dir PATH (default logs), --duration SECONDS,
              --diagnostics, --frame-timing (hardware only), --sixpack (T2 firmware)
 Bench only: --synthetic-age-ms 0..1000 (requires --synthetic)
 Default: automatically synchronize altitude and QNH from MSFS to the gauge.
@@ -37,8 +42,7 @@ Aircraft switches reconnect automatically; no restart or flag change is needed.
 Ctrl+C sends Disconnected and releases the port.
 --switch-demo runs three synthetic sessions to test recovery without MSFS.
 DCS is an experimental read-only Export.lua provider. Use --sixpack.
-Standby altitude/QNH/slip bindings are experimental for the stock F/A-18C;
-turn/pressure-altitude bindings and tray selection are not yet implemented.
+Aircraft bindings can be imported as profiles. Existing F-15C and Hornet bindings remain experimental; DCS controls are read-only.
 "#;
 fn main() {
     #[cfg(all(windows, feature = "msfs"))]
@@ -67,7 +71,7 @@ fn options(args: &[String]) -> io::Result<BTreeMap<String, String>> {
             "--msfs" | "--writeback" | "--diagnostics" | "--frame-timing" | "--switch-demo"
             | "--sixpack" | "--app-status" => String::new(),
             "--port" | "--config" | "--dll" | "--desktop" | "--synthetic" | "--replay"
-            | "--gauge-profile" | "--log-dir" | "--duration" | "--stop-file" | "--synthetic-age-ms" | "--dcs" => it
+            | "--gauge-profile" | "--profiles" | "--dcs-saved-games" | "--log-dir" | "--duration" | "--stop-file" | "--synthetic-age-ms" | "--dcs" => it
                 .next()
                 .filter(|v| !v.starts_with("--"))
                 .ok_or_else(|| io::Error::other(format!("value needed for {key}")))?
@@ -95,6 +99,11 @@ fn run() -> io::Result<()> {
     }
     let mode = &args[0];
     let opts = options(&args[1..])?;
+    if mode=="validate-profile" && opts.len()==1 {
+        let p=aircraft_profiles::store::read_profile(Path::new(opts.get("--gauge-profile").ok_or_else(||io::Error::other("--gauge-profile PATH required"))?))?;
+        p.validate()?;
+        println!("{}",json!({"valid":true,"name":p.name,"schema_version":p.schema_version,"bindings":p.bindings.as_ref().map(|b|b.sources.len()),"requires_jet_data":p.bindings.as_ref().is_some_and(|b|b.needs_jet_data())}));return Ok(());
+    }
     if mode == "devices" && opts.is_empty() {
         for p in config::candidates()? {
             println!(
@@ -124,8 +133,8 @@ fn run() -> io::Result<()> {
         return Err(io::Error::other("--synthetic-age-ms requires --synthetic"));
     }
     let writeback = opts.contains_key("--writeback");
-    if opts.contains_key("--dcs") && (!opts.contains_key("--sixpack") || opts.contains_key("--gauge-profile")) {
-        return Err(io::Error::other("DCS requires --sixpack; live aircraft profiles are not yet supported for DCS"));
+    if opts.contains_key("--dcs") && !opts.contains_key("--sixpack") {
+        return Err(io::Error::other("DCS requires --sixpack"));
     }
     let hardware = opts.contains_key("--config");
     if ["--msfs", "--synthetic", "--replay", "--switch-demo", "--dcs"]
@@ -137,6 +146,8 @@ fn run() -> io::Result<()> {
         || (writeback && !msfs)
         || (opts.contains_key("--dll") && !msfs)
         || (opts.contains_key("--frame-timing") && !hardware)
+        || ((opts.contains_key("--profiles") || opts.contains_key("--dcs-saved-games")) && !(msfs || opts.contains_key("--dcs")))
+        || (opts.contains_key("--dcs-saved-games") && !opts.contains_key("--dcs"))
     {
         return Err(io::Error::other("select one provider and one device; writeback requires MSFS, frame timing requires hardware"));
     }
@@ -201,6 +212,7 @@ fn run() -> io::Result<()> {
 fn create_provider(
     opts: &BTreeMap<String, String>,
     demo_index: &mut u32,
+    catalog:&aircraft_profiles::selection::Catalog,
 ) -> io::Result<Box<dyn SimulatorProvider>> {
     if opts.contains_key("--msfs") {
         let path = opts
@@ -208,9 +220,10 @@ fn create_provider(
             .ok_or_else(|| io::Error::other("--dll PATH required for MSFS"))?;
         #[cfg(all(windows, feature = "msfs"))]
         {
-            Ok(Box::new(sim_bridge::msfs::Msfs::new(
+            Ok(Box::new(sim_bridge::msfs::Msfs::with_bindings(
                 msfs_worker::Connection::open(Path::new(path))?,
-            )))
+                catalog.bindings(aircraft_profiles::Simulator::Msfs2020),
+            )?))
         }
         #[cfg(not(all(windows, feature = "msfs")))]
         {
@@ -219,7 +232,7 @@ fn create_provider(
         }
     } else if let Some(address) = opts.get("--dcs") {
         let address = address.parse().map_err(io::Error::other)?;
-        Ok(Box::new(sim_bridge::dcs::Dcs::bind(address)?))
+        Ok(Box::new(sim_bridge::dcs::Dcs::with_bindings(address,catalog.bindings(aircraft_profiles::Simulator::Dcs))?))
     } else if let Some(s) = opts.get("--synthetic") {
         let age = opts.get("--synthetic-age-ms").map_or(Ok(0), |v| v.parse::<u32>().map_err(io::Error::other))?;
         Ok(Box::new(Synthetic::new(seconds(s)? * 1000)?.with_sample_age(age)?))
@@ -238,6 +251,8 @@ fn execute(
     log: &logging::Log,
     duration: Option<u64>,
 ) -> io::Result<serde_json::Value> {
+    // Snapshot the selected catalog before opening simulator or device.
+    let catalog=profiles::load(opts)?;
     #[cfg(all(windows, feature = "msfs"))]
     let _timer = simconnect_native::timing::TimerResolution::one_ms()?;
     let mut demo_index = 0;
@@ -249,7 +264,7 @@ fn execute(
         log.record(json!({"provider_open_begin":{"attempt":open_attempt,
             "execute_elapsed_ms":provider_clock.elapsed().as_millis()}}))?;
         println!("Opening simulator source (attempt {open_attempt})...");
-        let result = create_provider(opts, &mut demo_index);
+        let result = create_provider(opts, &mut demo_index,&catalog);
         log.record(json!({"provider_open_end":{"attempt":open_attempt,
             "execute_elapsed_ms":provider_clock.elapsed().as_millis(),
             "duration_ms":began.elapsed().as_millis(),
@@ -271,10 +286,10 @@ fn execute(
             transport::DesktopWire::open(Path::new(&opts["--desktop"]))?,
         )?)
     };
-    let device: Box<dyn DeviceLink> = if let Some(path)=opts.get("--gauge-profile") {
-        if !opts.contains_key("--sixpack") {return Err(io::Error::other("Gauge profiles require --sixpack."));}
-        let profile=aircraft_profiles::store::read_profile(Path::new(path))?;
-        Box::new(transport::ProfileDevice::new(device,profile)?)
+    let device: Box<dyn DeviceLink> = if !catalog.profiles.is_empty() || opts.contains_key("--profiles") {
+        if catalog.manual && catalog.profiles[0].bindings.is_none() {
+            Box::new(transport::ProfileDevice::new(device,catalog.profiles[0].clone())?)
+        } else {Box::new(transport::AircraftDevice::new(device,catalog.clone()))}
     }else{device};
     runner::run(
         provider,

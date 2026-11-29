@@ -1,0 +1,229 @@
+{
+  "identifiers": [
+    "FA-18C_hornet"
+  ],
+  "sources": [
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "pitch"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "bank"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "ias"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "magnetic_heading"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "vsi"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_argument",
+        "device": 0,
+        "argument": 220
+      },
+      "range": [
+        0,
+        1
+      ],
+      "exclude_max": true
+    },
+    {
+      "reader": {
+        "kind": "dcs_argument",
+        "device": 0,
+        "argument": 219
+      },
+      "range": [
+        0,
+        1
+      ],
+      "exclude_max": true
+    },
+    {
+      "reader": {
+        "kind": "dcs_argument",
+        "device": 0,
+        "argument": 218
+      },
+      "range": [
+        0,
+        1
+      ],
+      "exclude_max": true
+    },
+    {
+      "reader": {
+        "kind": "dcs_argument",
+        "device": 0,
+        "argument": 223
+      },
+      "range": [
+        0,
+        1
+      ],
+      "exclude_max": true
+    },
+    {
+      "reader": {
+        "kind": "dcs_argument",
+        "device": 0,
+        "argument": 222
+      },
+      "range": [
+        0,
+        1
+      ],
+      "exclude_max": true
+    },
+    {
+      "reader": {
+        "kind": "dcs_argument",
+        "device": 0,
+        "argument": 221
+      },
+      "range": [
+        0,
+        1
+      ],
+      "exclude_max": true
+    },
+    {
+      "reader": {
+        "kind": "dcs_argument",
+        "device": 0,
+        "argument": 207
+      },
+      "range": [
+        -1,
+        1
+      ]
+    }
+  ],
+  "mappings": [
+    {
+      "quantity": "pitch_deg",
+      "operation": {
+        "kind": "linear",
+        "input": 0,
+        "factor": 57.29577951308232,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "roll_deg",
+      "operation": {
+        "kind": "linear",
+        "input": 1,
+        "factor": 57.29577951308232,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "indicated_airspeed_kt",
+      "operation": {
+        "kind": "linear",
+        "input": 2,
+        "factor": 1.9438444924406046,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "magnetic_heading_deg",
+      "operation": {
+        "kind": "linear",
+        "input": 3,
+        "factor": 57.29577951308232,
+        "offset": 0,
+        "wrap": 360
+      }
+    },
+    {
+      "quantity": "vertical_speed_fpm",
+      "operation": {
+        "kind": "linear",
+        "input": 4,
+        "factor": 196.85039370078738,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "indicated_altitude_ft",
+      "operation": {
+        "kind": "sum",
+        "terms": [
+          {
+            "input": 5,
+            "factor": 10000,
+            "digit_steps": 10
+          },
+          {
+            "input": 6,
+            "factor": 1000,
+            "digit_steps": 10
+          },
+          {
+            "input": 7,
+            "factor": 1000
+          }
+        ],
+        "offset": 0
+      },
+      "range": [
+        0,
+        65000
+      ]
+    },
+    {
+      "quantity": "barometer_inhg",
+      "operation": {
+        "kind": "sum",
+        "terms": [
+          {
+            "input": 8,
+            "factor": 1,
+            "digit_steps": 5
+          },
+          {
+            "input": 9,
+            "factor": 0.1,
+            "digit_steps": 10
+          },
+          {
+            "input": 10,
+            "factor": 0.01,
+            "digit_steps": 10
+          }
+        ],
+        "offset": 26
+      }
+    },
+    {
+      "quantity": "slip_ball",
+      "operation": {
+        "kind": "linear",
+        "input": 11,
+        "factor": 1,
+        "offset": 0
+      }
+    }
+  ],
+  "reference": "Stock Hornet AAU-52 arguments 220/219/218, 223/222/221 and SAI slip 207; test.15 mappings, live qualification pending."
+}

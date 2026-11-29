@@ -1,5 +1,10 @@
 # Portable F/A-18C read-only test
 
+For hardware with the installed tray app, use the new test.14 installer and
+[DCS hardware setup](DCS-HARDWARE-SETUP.md). The tray now selects DCS directly.
+The portable console procedure below is an alternative diagnostic workflow;
+do not run it at the same time as the tray.
+
 Run this package on the **DCS simulator PC**. DCS is not needed on the development
 PC. No Rust, Python, MSFS SDK, SimConnect installation or new firmware is needed
 on the simulator PC. The accepted v0.2.0 firmware can receive these T2 frames.

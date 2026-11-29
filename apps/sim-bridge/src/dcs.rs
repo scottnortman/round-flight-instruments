@@ -13,6 +13,7 @@ use std::{
 pub const MAX_PACKET: usize = 512;
 pub const MAX_TRANSPORT_AGE_MS: u64 = 100;
 const SILENCE_MS: u64 = 1000;
+const F15C_HEX: &str = "462d313543";
 
 #[derive(Debug)]
 struct Packet {
@@ -22,6 +23,7 @@ struct Packet {
     aircraft: String,
     state: Lifecycle,
     measurements: Measurements,
+    rates: Vec<(Quantity,Value)>,
 }
 
 fn integer(s: &str) -> Option<u64> {
@@ -39,7 +41,8 @@ fn decode(bytes: &[u8], wall_ms: u64) -> Option<Packet> {
         .split_ascii_whitespace()
         .collect();
     let hornet_packet = fields.first() == Some(&"RFI_DCS2") && fields.len() == 19;
-    if !hornet_packet && (fields.len() != 12 || fields[0] != "RFI_DCS1") {
+    let eagle_packet = fields.first() == Some(&"RFI_DCS3") && fields.len() == 16;
+    if !hornet_packet && !eagle_packet && (fields.len() != 12 || fields[0] != "RFI_DCS1") {
         return None;
     }
     let session = integer(fields[1]).filter(|v| *v != 0)?;
@@ -65,7 +68,18 @@ fn decode(bytes: &[u8], wall_ms: u64) -> Option<Packet> {
     if hornet_packet && !aircraft.eq_ignore_ascii_case(hornet::AIRCRAFT_HEX) {
         return None;
     }
+    if eagle_packet && !aircraft.eq_ignore_ascii_case(F15C_HEX) {
+        return None;
+    }
     let mut measurements = Measurements::new();
+    let eagle_fields: &[(usize, Quantity, f64)] = if eagle_packet {
+        &[
+            (12, Quantity::SeaLevelAltitudeFt, 1. / 0.3048),
+            (13, Quantity::MachNumber, 1.),
+            (14, Quantity::SlipBall, 1.),
+            (15, Quantity::TrueHeadingDeg, 180. / std::f64::consts::PI),
+        ]
+    } else { &[] };
     for (index, quantity, factor) in [
         (7, Quantity::PitchDeg, 180. / std::f64::consts::PI),
         (8, Quantity::RollDeg, 180. / std::f64::consts::PI),
@@ -76,7 +90,7 @@ fn decode(bytes: &[u8], wall_ms: u64) -> Option<Packet> {
             180. / std::f64::consts::PI,
         ),
         (11, Quantity::VerticalSpeedFpm, 60. / 0.3048),
-    ] {
+    ].into_iter().chain(eagle_fields.iter().copied()) {
         let value = if fields[index] == "-" {
             Value::Missing
         } else {
@@ -85,7 +99,7 @@ fn decode(bytes: &[u8], wall_ms: u64) -> Option<Packet> {
                 return None;
             }
             let mut v = raw * factor;
-            if quantity == Quantity::MagneticHeadingDeg {
+            if matches!(quantity, Quantity::MagneticHeadingDeg | Quantity::TrueHeadingDeg) {
                 if raw.abs() > 2. * std::f64::consts::TAU {
                     return None;
                 }
@@ -136,6 +150,9 @@ fn decode(bytes: &[u8], wall_ms: u64) -> Option<Packet> {
                 .ok()?;
         }
     }
+    let rates=if eagle_packet {
+        vec![(Quantity::TurnRateDps,measurements.get(Key::primary(Quantity::TrueHeadingDeg)).map_or(Value::Missing,|m|m.value))]
+    }else{Vec::new()};
     Some(Packet {
         session,
         sequence,
@@ -143,6 +160,7 @@ fn decode(bytes: &[u8], wall_ms: u64) -> Option<Packet> {
         aircraft: aircraft.to_owned(),
         state,
         measurements,
+        rates,
     })
 }
 
@@ -155,6 +173,8 @@ struct Stream {
     received_ms: u64,
     recovery: Option<RecoveryReason>,
     ended: bool,
+    rates: aircraft_bindings::RateHistory,
+    identity: String,
 }
 
 impl Stream {
@@ -167,11 +187,14 @@ impl Stream {
             received_ms: 0,
             recovery: None,
             ended: false,
+            rates: aircraft_bindings::RateHistory::default(),
+            identity: String::new(),
         }
     }
     fn end(&mut self, now: u64, reason: RecoveryReason) -> Observation {
         self.recovery = Some(reason);
         self.ended = true;
+        self.rates.clear();
         Observation {
             at_ms: now,
             state: Lifecycle::Disconnected,
@@ -197,6 +220,11 @@ impl Stream {
                 packet.measurements = Measurements::new();
             }
         }
+        let age=packet.measurements.iter().next().map_or(0,|m|m.age_ms);
+        let mut evaluation=aircraft_bindings::Evaluation{measurements:packet.measurements,rates:packet.rates};
+        self.rates.apply(&mut evaluation,packet.model_ms,age,packet.state==Lifecycle::Running);
+        packet.measurements=evaluation.measurements;
+        self.identity=hex_identity(&packet.aircraft).unwrap_or_default();
         self.session = packet.session;
         self.aircraft = packet.aircraft;
         self.sequence = packet.sequence;
@@ -223,6 +251,60 @@ impl Stream {
 pub struct Dcs {
     socket: UdpSocket,
     stream: Stream,
+    bindings: Vec<aircraft_bindings::Bindings>,
+}
+fn hex_identity(hex:&str)->Option<String> {
+    if hex.is_empty() || hex.len()>128 || hex.len()%2!=0 || !hex.bytes().all(|b|b.is_ascii_hexdigit()) {return None;}
+    let bytes=(0..hex.len()).step_by(2).map(|i|u8::from_str_radix(&hex[i..i+2],16)).collect::<Result<Vec<_>,_>>().ok()?;
+    String::from_utf8(bytes).ok().filter(|s|!s.chars().any(char::is_control))
+}
+fn decode_profiled(bytes:&[u8],wall_ms:u64,bindings:&[aircraft_bindings::Bindings])->Option<Packet> {
+    if !bytes.starts_with(b"RFI_DCS4 ") {
+        let packet=decode(bytes,wall_ms)?;
+        if let Some(name)=hex_identity(&packet.aircraft) {
+          if let Some(binding)=bindings.iter().find(|b|b.matches(&name)) {
+            let legacy=(name=="F-15C" && *binding==aircraft_bindings::f15c())
+                || (name=="FA-18C_hornet" && *binding==aircraft_bindings::hornet());
+            // A standard plan can temporarily show the common fields from
+            // an older exporter. A custom plan needs a matching fingerprint.
+            let common = bytes.starts_with(b"RFI_DCS1 ")
+                && (*binding == aircraft_bindings::dcs_standard(&name)
+                    || (name == aircraft_bindings::F5_FULL && *binding == aircraft_bindings::f5()));
+            if !legacy && !common {return None;}
+          }
+        }
+        return Some(packet);
+    }
+    if bytes.len()>MAX_PACKET || !bytes.is_ascii() {return None;}
+    let fields=std::str::from_utf8(bytes).ok()?.split_ascii_whitespace().collect::<Vec<_>>();
+    if fields.len()<9 {return None;}
+    let name=hex_identity(fields[5])?;
+    let generic = bindings.iter().find(|b| b.matches(aircraft_bindings::DCS_DEFAULT_ID));
+    let current = bindings.iter().find(|b| b.matches(&name)).or(generic)?;
+    let legacy;
+    let binding = if current.fingerprint() == fields[7] {
+        current
+    } else if name == "F-15C" && *current == aircraft_bindings::f15c() {
+        legacy = aircraft_bindings::legacy_f15c();
+        (legacy.fingerprint() == fields[7]).then_some(&legacy)?
+    } else {
+        return None;
+    };
+    if fields.len()!=8+binding.sources.len() {return None;}
+    // Reuse the unchanged transport, identity, epoch and lifecycle validation.
+    let header=format!("RFI_DCS1 {} - - - - -",fields[1..7].join(" "));
+    let mut packet=decode(header.as_bytes(),wall_ms)?;
+    let raw=fields[8..].iter().map(|s|if *s=="-" {Some(None)} else {
+        s.parse::<f64>().ok().filter(|v|v.is_finite()).map(Some)
+    }).collect::<Option<Vec<_>>>()?;
+    let mut evaluation=binding.evaluate(&raw,wall_ms.saturating_sub(integer(fields[3])?) as u32);
+    if packet.state!=Lifecycle::Running {
+        let mut missing=Measurements::new();
+        for mut m in evaluation.measurements.iter().copied() {m.value=Value::Missing;missing.push(m).ok()?;}
+        evaluation.measurements=missing;
+    }
+    packet.measurements=evaluation.measurements;packet.rates=evaluation.rates;
+    Some(packet)
 }
 impl Dcs {
     /// Bind only a local interface. No simulator code or control command is run.
@@ -237,10 +319,18 @@ impl Dcs {
         Ok(Self {
             socket,
             stream: Stream::new(),
+            bindings: aircraft_bindings::dcs_stock().into(),
         })
+    }
+    pub fn with_bindings(address:SocketAddr,bindings:Vec<aircraft_bindings::Bindings>)->io::Result<Self> {
+        for b in &bindings {b.validate(true)?;}
+        let mut dcs=Self::bind(address)?;dcs.bindings=bindings;Ok(dcs)
     }
 }
 impl SimulatorProvider for Dcs {
+    fn aircraft_identity(&self)->Option<&str> {
+        (!self.stream.identity.is_empty() && !self.stream.ended).then_some(self.stream.identity.as_str())
+    }
     fn kind(&self) -> Provider {
         Provider::Dcs
     }
@@ -268,7 +358,7 @@ impl SimulatorProvider for Dcs {
                     let Ok(wall) = SystemTime::now().duration_since(UNIX_EPOCH) else {
                         continue;
                     };
-                    let Some(packet) = decode(&buffer[..len], wall.as_millis() as u64) else {
+                    let Some(packet) = decode_profiled(&buffer[..len], wall.as_millis() as u64,&self.bindings) else {
                         continue;
                     };
                     if let Some(observation) = self.stream.accept(packet, now) {
@@ -298,6 +388,80 @@ mod tests {
     }
     fn packet(sequence: u64) -> Packet {
         decode(wire(10, sequence, 1000, sequence).as_bytes(), 1020).unwrap()
+    }
+    #[test]
+    fn f15c_extensions_are_supported_without_changing_legacy_aircraft() {
+        let wire = "RFI_DCS3 10 1 1000 1 462d313543 running 0.1 -0.2 51.444444444 -0.1 5.08 3048 1.25 -0.3 0.75";
+        let p = decode(wire.as_bytes(), 1020).expect("F-15C telemetry must be accepted");
+        let o = Stream::new().accept(p, 50).unwrap();
+        assert_eq!(value(&o, Quantity::SlipBall), -0.3);
+        assert!((value(&o, Quantity::SeaLevelAltitudeFt) - 10000.).abs() < 1e-8);
+        assert_eq!(value(&o, Quantity::MachNumber), 1.25);
+        assert!(o.measurements.get(Key::primary(Quantity::IndicatedAltitudeFt)).is_none());
+        assert!(o.measurements.get(Key::primary(Quantity::BarometerInHg)).is_none());
+    }
+    fn eagle(sequence: u64, ms: u64, heading: Option<f64>, state: &str) -> Packet {
+        let heading = heading.map_or("-".into(), |v| (v.to_radians()).to_string());
+        decode(format!("RFI_DCS3 10 {sequence} 1000 {ms} {F15C_HEX} {state} 0.1 -0.2 231.5 -0.1 5.08 3048 1.25 -0.3 {heading}").as_bytes(), 1020).unwrap()
+    }
+    #[test]
+    fn f15c_turn_rate_wraps_right_and_left_and_resets_after_discontinuities() {
+        for (a,b,expected) in [(359.98,0.04,3.),(0.04,359.98,-3.)] {
+            let mut s = Stream::new();
+            let first = s.accept(eagle(1,100,Some(a),"running"),0).unwrap();
+            assert_eq!(first.measurements.get(Key::primary(Quantity::TurnRateDps)).unwrap().value,Value::Missing);
+            let next = s.accept(eagle(2,120,Some(b),"running"),20).unwrap();
+            assert!((value(&next,Quantity::TurnRateDps)-expected).abs()<1e-8);
+            assert_eq!(next.measurements.get(Key::primary(Quantity::TurnRateDps)).unwrap().age_ms,40);
+            s.accept(eagle(3,120,Some(b),"paused"),40).unwrap();
+            let resumed=s.accept(eagle(4,140,Some(a),"running"),60).unwrap();
+            assert_eq!(resumed.measurements.get(Key::primary(Quantity::TurnRateDps)).unwrap().value,Value::Missing);
+            let gap=s.accept(eagle(5,400,Some(b),"running"),320).unwrap();
+            assert_eq!(gap.measurements.get(Key::primary(Quantity::TurnRateDps)).unwrap().value,Value::Missing);
+            s.accept(eagle(6,420,None,"running"),340).unwrap();
+            let recovered=s.accept(eagle(7,440,Some(a),"running"),360).unwrap();
+            assert_eq!(recovered.measurements.get(Key::primary(Quantity::TurnRateDps)).unwrap().value,Value::Missing);
+        }
+    }
+    #[test]
+    fn f15c_payload_rejects_wrong_aircraft_bad_units_and_paused_numbers() {
+        let wire = "RFI_DCS3 10 1 1000 1 462d313543 running 0.1 -0.2 51.444444444 -0.1 5.08 3048 1.25 -0.3 0.75";
+        for bad in [wire.replace(F15C_HEX,hornet::AIRCRAFT_HEX),wire.replace("1.25","NaN"),wire.replace("1.25","10.01"),wire.replace("-0.3","1.01"),format!("{wire} 1")] {
+            assert!(decode(bad.as_bytes(),1020).is_none());
+        }
+        let paused=decode(wire.replace("running","paused").as_bytes(),1020).unwrap();
+        assert!(paused.measurements.iter().all(|m|m.value==Value::Missing));
+    }
+    #[test]
+    fn declarative_f15c_and_hornet_match_test15_and_stale_mapping_ids_are_rejected() {
+        for (binding,legacy,raw) in [
+            (aircraft_bindings::f15c(),"RFI_DCS3 10 1 1000 1 462d313543 running 0.1 -0.2 51.444444444 -0.1 5.08 3048 1.25 -0.3 0.75","0.1 -0.2 51.444444444 -0.1 5.08 3048 1.25 -0.3 0.75 735"),
+            (aircraft_bindings::hornet(),"RFI_DCS2 10 1 1000 1 46412d3138435f686f726e6574 running 0.1 -0.2 51.444444444 -0.1 5.08 0.1 0.2 0.345 0.6 0.9 0.2 -0.25","0.1 -0.2 51.444444444 -0.1 5.08 0.1 0.2 0.345 0.6 0.9 0.2 -0.25"),
+        ] {
+            let old=decode(legacy.as_bytes(),1020).unwrap();
+            let header=legacy.split_ascii_whitespace().skip(1).take(6).collect::<Vec<_>>().join(" ");
+            let packet=format!("RFI_DCS4 {header} {} {raw}",binding.fingerprint());
+            let new=decode_profiled(packet.as_bytes(),1020,std::slice::from_ref(&binding)).unwrap();
+            for expected in old.measurements.iter() {
+                let got=new.measurements.get(expected.key).unwrap();
+                assert_eq!(expected.age_ms,got.age_ms);
+                match (expected.value,got.value) {
+                    (Value::Valid(a),Value::Valid(b))=>assert!((a-b).abs()<1e-8,"{:?}",expected.key),
+                    (a,b)=>assert_eq!(a,b),
+                }
+            }
+            assert!(decode_profiled(packet.replace(&binding.fingerprint(),"00000000").as_bytes(),1020,std::slice::from_ref(&binding)).is_none());
+            assert!(decode_profiled(packet.replace("running","paused").as_bytes(),1020,std::slice::from_ref(&binding)).unwrap().measurements.iter().all(|m|m.value==Value::Missing));
+        }
+        for hex in ["a","zz","",&"a".repeat(130)] {assert!(hex_identity(hex).is_none());}
+    }
+    #[test]
+    fn old_eagle_manifest_still_decodes_without_reference_pressure() {
+        let legacy = aircraft_bindings::legacy_f15c();
+        let wire = format!("RFI_DCS4 10 1 1000 1 {F15C_HEX} running {} 0.1 -0.2 231.5 -0.1 5.08 3048 1.25 -0.3 0.75", legacy.fingerprint());
+        let packet = decode_profiled(wire.as_bytes(), 1020, &[aircraft_bindings::f15c()]).unwrap();
+        assert!(packet.measurements.get(Key::primary(Quantity::AtmosphereReferenceInHg)).is_none());
+        assert!(packet.measurements.get(Key::primary(Quantity::SeaLevelAltitudeFt)).is_some());
     }
     fn value(o: &Observation, q: Quantity) -> f64 {
         match o.measurements.get(Key::primary(q)).unwrap().value {

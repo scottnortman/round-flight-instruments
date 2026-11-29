@@ -90,6 +90,7 @@ struct DeviceData {
     duplicate_control: bool,
     control_delay: u64,
     switch_before_claim: bool,
+    legacy_caps: bool,
 }
 impl Default for DeviceData {
     fn default() -> Self {
@@ -100,6 +101,7 @@ impl Default for DeviceData {
             duplicate_control: false,
             control_delay: 0,
             switch_before_claim: false,
+            legacy_caps: false,
         }
     }
 }
@@ -127,6 +129,9 @@ impl DeviceLink for TestDevice {
             .as_str()
             .trim()
             .to_string();
+        if command == "protocol capabilities" && d.legacy_caps {
+            response = response.replace(" jet_data=J1", "").replace(" atmosphere_data=A1", "");
+        }
         if command.starts_with("T1 ") {
             if d.bad_ack {
                 response = response.replace("session=10 ", "session=11 ");
@@ -154,8 +159,11 @@ fn rig_selected(writeback: bool, selected: instrument_core::Instrument) -> Rig {
     rig_profile(writeback, selected, false)
 }
 fn rig_profile(writeback: bool, selected: instrument_core::Instrument, multi: bool) -> Rig {
+    rig_profile_legacy(writeback,selected,multi,false)
+}
+fn rig_profile_legacy(writeback: bool, selected: instrument_core::Instrument, multi: bool, legacy_caps: bool) -> Rig {
     let clock = TestClock(Rc::new(Cell::new(0)));
-    let device = Rc::new(RefCell::new(DeviceData::default()));
+    let device = Rc::new(RefCell::new(DeviceData {legacy_caps, ..DeviceData::default()}));
     device
         .borrow_mut()
         .app
@@ -180,6 +188,59 @@ fn rig_profile(writeback: bool, selected: instrument_core::Instrument, multi: bo
         provider,
         device,
     }
+}
+#[test]
+fn extended_quantities_are_negotiated_without_breaking_original_t2_firmware() {
+    use simulator_link::measurements::Value;
+    for legacy in [false,true] {
+        let mut r=rig_profile_legacy(false,instrument_core::Instrument::Airspeed,true,legacy);
+        let mut measurements=Measurements::new();
+        for (q,v) in [(Quantity::IndicatedAirspeedKt,450.),(Quantity::MachNumber,1.25),(Quantity::SeaLevelAltitudeFt,10000.),(Quantity::AtmosphereReferenceInHg,28.94)] {
+            measurements.push(simulator_link::measurements::Measurement {key:Key::primary(q),value:Value::Valid(v),age_ms:0}).unwrap();
+        }
+        r.provider.borrow_mut().observations.push_back(Observation {at_ms:0,state:Lifecycle::Running,measurements});
+        let tick=r.session.poll().unwrap();
+        let frame=simulator_link::multi::Frame::decode(&tick.telemetry.unwrap().0).unwrap();
+        assert!(frame.measurements.get(Key::primary(Quantity::IndicatedAirspeedKt)).is_some());
+        assert_eq!(frame.measurements.get(Key::primary(Quantity::MachNumber)).is_some(),!legacy);
+        assert_eq!(frame.measurements.get(Key::primary(Quantity::SeaLevelAltitudeFt)).is_some(),!legacy);
+        assert_eq!(frame.measurements.get(Key::primary(Quantity::AtmosphereReferenceInHg)).is_some(),!legacy);
+    }
+}
+#[test]
+fn automatic_configuration_remains_at_sequence_zero_while_waiting_for_aircraft_identity() {
+    struct Identified {inner:TestProvider,ready:Rc<Cell<bool>>}
+    impl SimulatorProvider for Identified {
+        fn aircraft_identity(&self)->Option<&str> {self.ready.get().then_some("Fixture")}
+        fn kind(&self)->Provider {self.inner.kind()}
+        fn capabilities(&self)->Capabilities<'_> {self.inner.capabilities()}
+        fn poll(&mut self,now:u64)->Option<Observation> {self.inner.poll(now)}
+    }
+    struct Configured {inner:TestDevice,applied:bool}
+    impl DeviceLink for Configured {
+        fn request(&mut self,c:&str)->io::Result<String> {self.inner.request(c)}
+        fn select_aircraft(&mut self,identity:Option<&str>)->io::Result<bool> {
+            if identity.is_none(){return Ok(false);}
+            if !self.applied {
+                let p=instrument_core::gauge_profile::Profile{id:instrument_core::device::Uuid::v4([1;16]),revision:1,airspeed_max:600,linear:true,limits:None,vsi_max:6000};
+                let mut packet=String::new();p.encode(10,&mut packet).unwrap();
+                let ack=self.inner.request(&packet)?;assert!(ack.starts_with("OK gauge_profile"),"{ack}");self.applied=true;
+            }Ok(true)
+        }
+    }
+    let clock=TestClock(Rc::new(Cell::new(0)));
+    let device=Rc::new(RefCell::new(DeviceData::default()));
+    let ready=Rc::new(Cell::new(false));
+    let provider=Rc::new(RefCell::new(ProviderData::default()));
+    let mut session=Session::open_profile(Box::new(Identified{inner:TestProvider(provider.clone()),ready:ready.clone()}),
+        Configured{inner:TestDevice{data:device.clone(),clock:clock.clone()},applied:false},clock.clone(),10,false,true).unwrap();
+    for now in [0,2000] {
+        clock.0.set(now);provider.borrow_mut().observations.push_back(Observation{at_ms:now,state:Lifecycle::Loading,measurements:Measurements::new()});
+        assert!(session.poll().unwrap().telemetry.is_none());
+    }
+    assert_eq!(session.statistics().frames,0);
+    ready.set(true);clock.0.set(2010);provider.borrow_mut().observations.push_back(observation(2010,Lifecycle::Running,29.92));
+    assert!(session.poll().unwrap().telemetry.is_some());assert!(device.borrow().app.gauge_profile().is_some());
 }
 #[test]
 fn altimeter_profile_selects_its_face_on_initial_open_and_recovery() {

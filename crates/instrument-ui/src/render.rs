@@ -754,6 +754,7 @@ fn draw_gauge_overlay<T: Target>(target: &mut T, s: Snapshot) {
     if s.selected==Instrument::Vsi {crate::vsi::draw(target,s.vsi_model(),s.source_label);return;}
     if s.selected == Instrument::Airspeed {
         crate::airspeed::draw(target, s.airspeed_model(), s.source_label);
+        crate::airspeed::draw_mach(target, s.mach);
         return;
     }
     if s.selected == Instrument::Turn {
@@ -773,7 +774,21 @@ fn draw_gauge_overlay<T: Target>(target: &mut T, s: Snapshot) {
     }
     let mut c = Canvas::new(target);
     // Barometer digits belong to dynamic damage tracking, not the cached face.
-    draw_kollsman_value(
+    if s.atmosphere_reference.is_some() {
+        let mut pressure = Text::new();
+        if let Some(reference) = s.atmosphere_inhg() {
+            let _ = write!(pressure, "REF {reference:.2}");
+        } else {
+            let _ = pressure.write_str("REF --.--");
+        }
+        c.rect(273., KOLLSMAN_TOP + 3., 130., 36., 0);
+        c.text_on(338., KOLLSMAN_TOP + 24., 16., pressure.str(), (WHITE, 0));
+    } else if s.altitude_is_msl {
+        c.rect(273., KOLLSMAN_TOP + 3., 130., 36., 0);
+        c.text_on(338., KOLLSMAN_TOP + 24., 27., "MSL", (WHITE, 0));
+        c.rect(409., KOLLSMAN_TOP + 8., 39., 24., rgb(9, 14, 19));
+        c.text_on(428., KOLLSMAN_TOP + 24., 20., "FT", (WHITE, rgb(9, 14, 19)));
+    } else { draw_kollsman_value(
         &mut c,
         s.baro_inhg,
         if s.kollsman_pressed && s.editor.is_none() && s.model().hands_deg.is_some() {
@@ -781,7 +796,7 @@ fn draw_gauge_overlay<T: Target>(target: &mut T, s: Snapshot) {
         } else {
             0
         },
-    );
+    ); }
     let m = s.model();
     if let Some([hundreds, thousands, tenthousands]) = m.hands_deg {
         c.line(
@@ -846,6 +861,11 @@ fn draw_gauge_overlay<T: Target>(target: &mut T, s: Snapshot) {
         if !s.altitude_hidden {
             c.rect(125., 285., 230., 38., ALTITUDE_PANEL);
             c.text_bold_on(240., 307., 32., a.str(), (0, ALTITUDE_PANEL));
+            if s.atmosphere_reference.is_some() {
+                let label = if s.altitude_is_msl { "MSL ALT" } else { "EST PRESS ALT" };
+                c.rect(170., 324., 140., 18., 0);
+                c.text_on(240., 334., 11., label, (WHITE, 0));
+            }
         }
     } else {
         // The cross and banner share the dial center. The font's ink sits
@@ -1379,6 +1399,7 @@ mod tests {
             let mut reference = output.clone();
             let mut snapshot = Snapshot {
                 device: instrument_core::device::Info::default(),
+                altitude_is_msl: false, atmosphere_reference: None, mach: None,
                 heading: instrument_core::Reading { value: Some(0.), quality: instrument_core::Quality::Valid, age_ms: Some(0) },
                 vsi: instrument_core::Reading { value: Some(0.), quality: instrument_core::Quality::Valid, age_ms: Some(0) },
                 ias: instrument_core::Reading { value: Some(120.), quality: instrument_core::Quality::Valid, age_ms: Some(0) },
@@ -1489,6 +1510,7 @@ mod tests {
             for n in 0..60 {
                 let snapshot = Snapshot {
                 device: instrument_core::device::Info::default(),
+                altitude_is_msl: false, atmosphere_reference: None, mach: None,
                     heading: instrument_core::Reading { value: Some(0.), quality: instrument_core::Quality::Valid, age_ms: Some(0) },
                     vsi: instrument_core::Reading { value: Some(0.), quality: instrument_core::Quality::Valid, age_ms: Some(0) },
                     ias: instrument_core::Reading { value: Some(120.), quality: instrument_core::Quality::Valid, age_ms: Some(0) },
@@ -1768,6 +1790,7 @@ mod tests {
             let mut pixels = std::vec![0u16;size*size];
             let valid = Snapshot {
                 device: instrument_core::device::Info::default(),
+                altitude_is_msl: false, atmosphere_reference: None, mach: None,
                 heading: instrument_core::Reading { value: Some(0.), quality: instrument_core::Quality::Valid, age_ms: Some(0) },
                 vsi: instrument_core::Reading { value: Some(0.), quality: instrument_core::Quality::Valid, age_ms: Some(0) },
                 ias: instrument_core::Reading { value: Some(120.), quality: instrument_core::Quality::Valid, age_ms: Some(0) },
@@ -1844,6 +1867,33 @@ mod tests {
                     "old pointer remained after invalidation"
                 );
                 assert_eq!(pixels[0], 0, "round viewport corner must remain black");
+            }
+        }
+    }
+
+    #[test]
+    fn jet_mach_and_msl_transitions_restore_all_three_buffers() {
+        let mut app=instrument_core::App::new();app.apply(instrument_core::Command::LevelPreset).unwrap();app.tick(0);
+        for gauge in [Instrument::Airspeed,Instrument::Altimeter,Instrument::Consolidated,Instrument::Debug] {
+            let mut bg=std::vec![0;480*480];
+            let mut renderer=CachedRenderer::new(&mut bg,480,480).unwrap();
+            let mut buffers=core::array::from_fn::<_,3,_>(|_|std::vec![0;480*480]);
+            let mut histories=core::array::from_fn::<_,3,_>(|_|crate::damage::FrameHistory::new());
+            let mut expected=std::vec![0;480*480];
+            for n in 0..8 {
+                let mut s=Snapshot::from_app(&app);s.selected=gauge;s.external=true;s.source_label="DCS WORLD";
+                s.altitude_is_msl=n%3==0;
+                s.atmosphere_reference=(n%3==1).then_some(Reading {
+                    quality: Quality::Valid, value: Some(27. + n as f32 / 10.), age_ms: Some(0)
+                });
+                s.baro_inhg=if s.altitude_is_msl{f32::NAN}else{29.92};
+                s.mach=if n%3==0{None}else{Some(Reading{value:Some(1.25+n as f32/10.),quality:Quality::Valid,age_ms:Some(0)})};
+                if n%4==3{s=s.aged(500);}
+                draw_frame(&mut expected,480,480,s,false);
+                for i in 0..3 {
+                    renderer.draw_incremental(&mut buffers[i],&mut histories[i],s,false);
+                    assert_eq!(buffers[i],expected,"gauge={gauge:?} frame={n} buffer={i}");
+                }
             }
         }
     }

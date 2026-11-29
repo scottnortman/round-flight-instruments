@@ -26,7 +26,16 @@ pub fn render(
     pixels: &mut [u16],
     size: u32,
 ) -> Result<(), ValidationError> {
+    render_with_mach(gauges, gauge, sample, pixels, size, None)
+}
+pub fn render_with_mach(
+    gauges: &Gauges, gauge: Instrument, sample: Sample,
+    pixels: &mut [u16], size: u32, mach: Option<f32>,
+) -> Result<(), ValidationError> {
     gauges.validate()?;
+    if mach.is_some_and(|v| !instrument_core::simulator_link::measurements::Quantity::MachNumber.accepts(v as f64)) {
+        return Err(ValidationError("Mach preview must be 0–10.".into()));
+    }
     let mut app = App::new();
     app.apply(Command::LevelPreset).unwrap();
     let mut set = |field, value| {
@@ -69,6 +78,9 @@ pub fn render(
     app.tick(0);
     let mut snapshot = instrument_ui::Snapshot::from_app(&app);
     snapshot.source_label = "PREVIEW";
+    snapshot.mach = mach.map(|value| instrument_core::Reading {
+        value: Some(value), quality: instrument_core::Quality::Valid, age_ms: Some(0),
+    });
     if gauge == Instrument::Airspeed {
         snapshot.ias = instrument_core::Reading {
             value: Some(sample.first),

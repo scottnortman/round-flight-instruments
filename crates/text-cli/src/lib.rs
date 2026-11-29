@@ -437,7 +437,7 @@ pub fn execute_with_display(
             if let Some(p)=app.gauge_profile() {writeln!(r,"OK gauge_profile id={} revision={} session={} airspeed_max={} linear={} limits={} vsi_max={}",p.id,p.revision,app.external().map_or(0,|e|e.session),p.airspeed_max,p.linear,p.limits.is_some(),p.vsi_max)}
             else {writeln!(r,"OK gauge_profile id=none")}
         },
-        Command::Capabilities => writeln!(r,"OK capabilities protocols=T1,T2 max_line=512 gauges=altimeter,attitude,turn,airspeed,heading,vsi,consolidated,debug controls=barometer active_only=true control_claim=true gauge_config=G1"),
+        Command::Capabilities => writeln!(r,"OK capabilities protocols=T1,T2 max_line=512 gauges=altimeter,attitude,turn,airspeed,heading,vsi,consolidated,debug controls=barometer active_only=true control_claim=true gauge_config=G1 jet_data=J1 atmosphere_data=A1"),
         Command::SourceImu | Command::SourceStatus if app.imu_bench() => {
             let p=app.reading(Field::PitchDeg,now); let roll=app.reading(Field::RollDeg,now);
             let held=app.imu_last_good();

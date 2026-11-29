@@ -12,19 +12,21 @@ const RED: u16 = rgb(255, 110, 110);
 
 pub fn rows(s: Snapshot) -> [(&'static str, Reading); 10] {
     [
-        ("ALT FT", if s.external { s.altitude } else {
+        (if s.altitude_is_msl {"MSL FT"} else if s.atmosphere_reference.is_some() {"EST ALT FT"} else {"ALT FT"}, if s.external { s.altitude } else {
             Reading {value: s.model().indicated_ft, quality: s.model().quality, ..s.altitude}
         }),
-        ("PALT FT", s.pressure_altitude), ("IAS KT", s.ias),
+        s.mach.map_or(("PALT FT", s.pressure_altitude),|r|("MACH",r)), ("IAS KT", s.ias),
         ("PITCH DEG", s.pitch), ("ROLL DEG", s.roll),
         ("HDG MAG", s.heading), ("TURN D/S", s.turn_rate),
         ("SLIP", s.ball), ("VSI FPM", s.vsi),
-        ("QNH INHG", Reading { value: s.baro_inhg.is_finite().then_some(s.baro_inhg),
-            quality: s.baro_quality, age_ms: s.baro_age_ms }),
+        s.atmosphere_reference.map_or(
+            ("QNH INHG", Reading { value: s.baro_inhg.is_finite().then_some(s.baro_inhg),
+                quality: s.baro_quality, age_ms: s.baro_age_ms }),
+            |pressure| ("REF INHG", pressure)),
     ]
 }
 pub fn lifetime_ms(s: Snapshot) -> Option<u64> {
-    let limits = [1000, 1000, s.airspeed_stale_ms(), s.attitude_stale_ms(),
+    let limits = [1000, if s.mach.is_some(){500}else{1000}, s.airspeed_stale_ms(), s.attitude_stale_ms(),
         s.attitude_stale_ms(), s.heading_stale_ms(), s.turn_stale_ms(),
         s.turn_stale_ms(), s.vsi_stale_ms(), 1000];
     rows(s).into_iter().zip(limits).enumerate()

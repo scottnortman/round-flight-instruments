@@ -1,12 +1,15 @@
-# Live delivery in test.13
+# Scan and select aircraft profiles
 
-Use **Use on connected board** to save and manually activate a profile. The tray
-app reconnects, delivers a single validated session-bound configuration, and
-reports the acknowledged name/revision in Status. Save changes to an active
-profile to deliver its new revision. **Use defaults** removes the selection.
-Read-only still permits display configuration; neither action writes simulator
-controls. Preview samples stay local. Match aircraft manually; there is no
-automatic aircraft matching. See [current test instructions](MSFS-TEST-13.md).
+Select DCS World or MSFS 2020 in the tray, then open **Aircraft profiles** and
+click **Scan aircraft**. Select an aircraft from the list and click **Use
+selected profile**. Choose **Match aircraft automatically** to follow aircraft
+switches. **Use defaults** clears the selection. Status shows the aircraft
+identity and the profile revision confirmed by the board.
+
+You can also import a prepared profile and save it. Preview samples stay local.
+Exact identifiers in schema-2 bindings enable automatic matching. Legacy
+display-only profiles support manual selection. See the [bindings and matching
+guide](AIRCRAFT-PROFILE-BINDINGS.md).
 
 The historical milestone notes below describe test.12's preview-only behavior.
 
@@ -48,7 +51,8 @@ instrument-profile-editor.exe --profile-dir D:\some\profile-folder
 2. Choose the simulator, then enter the exact aircraft package/add-on and
    variant identifiers. These are manually supplied matching keys in this
    milestone; the editor does not discover or verify the installed aircraft.
-   MSFS 2024 and DCS entries support profile authoring only, not a new live adapter.
+   DCS World supports live read-only telemetry and display-profile delivery.
+   MSFS 2024 supports profile authoring only.
 3. Set the **Airspeed full scale**, from 40 to 1,000 KIAS in steps of 10.
    **Prototype layout** scales the phone-tested nonlinear dial; **Linear layout**
    distributes the selected range uniformly across the same 342-degree sweep.

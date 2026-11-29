@@ -15,8 +15,9 @@ fn wide(v: [f64; 4]) -> [f64; 16] {
     out
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum Notice {
+    Identity { request:u32, object:u32, aircraft:String },
     Open,
     Ignore,
     Quit,
@@ -40,6 +41,9 @@ pub enum Notice {
     },
 }
 pub trait Api {
+    fn configure(&mut self,_variables:&[(String,String)])->io::Result<()> {
+        Err(io::Error::other("This simulator reader does not support profile variable definitions."))
+    }
     fn set_baro_before(&mut self, pressure16: u32, deadline: std::time::Instant) -> io::Result<()> {
         if std::time::Instant::now() >= deadline {
             return Err(io::Error::other("control dispatch expired"));
@@ -54,6 +58,11 @@ pub trait Api {
     fn request(&mut self, id: u32, heartbeat: bool) -> io::Result<()>;
 }
 pub struct Msfs<A> {
+    binding_catalog: Option<Vec<aircraft_bindings::Bindings>>,
+    mapping: Option<aircraft_bindings::Bindings>,
+    identity: Option<String>,
+    identified_object: Option<u32>,
+    rate_history: aircraft_bindings::RateHistory,
     dispatch_deadline: Option<std::time::Instant>,
     api: A,
     control_session: Option<u64>,
@@ -80,6 +89,7 @@ pub struct Msfs<A> {
 impl<A: Api> Msfs<A> {
     pub fn new(api: A) -> Self {
         Self {
+            binding_catalog:None,mapping:None,identity:None,identified_object:None,rate_history:Default::default(),
             dispatch_deadline: None,
             api,
             control_session: None,
@@ -104,7 +114,12 @@ impl<A: Api> Msfs<A> {
             state: Lifecycle::Loading,
         }
     }
+    pub fn with_bindings(api:A,bindings:Vec<aircraft_bindings::Bindings>)->io::Result<Self> {
+        for b in &bindings {b.validate(false)?;}
+        let mut value=Self::new(api);value.binding_catalog=Some(bindings);Ok(value)
+    }
     fn empty(&mut self, now: u64, state: Lifecycle) {
+        self.rate_history.clear();
         self.last_valid = None;
         if let Some((r, at, Status::Sent)) = self.control_pending {
             self.control_pending = Some((r, at, Status::Rejected));
@@ -159,6 +174,32 @@ impl<A: Api> Msfs<A> {
     }
     fn event(&mut self, now: u64, notice: Notice) {
         match notice {
+            Notice::Identity{request,object,aircraft}=>{
+                if self.pending.is_none_or(|(id,_)|id!=request) {return;}
+                if self.pending.is_some_and(|(_,at)|now.checked_sub(at).is_none_or(|age|age>=1000)) {
+                    self.recoverable_end(now,RecoveryReason::ConnectionLost,"expired aircraft TITLE response");return;
+                }
+                if self.identity.as_ref().is_some_and(|old|old!=&aircraft) {
+                    self.recoverable_end(now,RecoveryReason::SessionChanged,"aircraft TITLE changed");return;
+                }
+                if self.identified_object.is_some_and(|old|old!=object) {
+                    self.recoverable_end(now,RecoveryReason::SessionChanged,"aircraft identity object changed");return;
+                }
+                if self.identity.is_none() {
+                    if let Some(catalog)=&self.binding_catalog {
+                        let binding=catalog.iter().find(|b|b.matches(&aircraft) || b.identifiers.is_empty())
+                            .cloned().unwrap_or_else(aircraft_bindings::msfs_standard);
+                        let variables=binding.sources.iter().map(|s|match &s.reader {
+                            aircraft_bindings::Reader::SimVar{name,unit}=>(name.clone(),unit.clone()),
+                            _=>unreachable!("validated MSFS profile"),
+                        }).collect::<Vec<_>>();
+                        if let Err(e)=self.api.configure(&variables) {self.end(now,e);return;}
+                        self.mapping=Some(binding);self.pending=None;
+                    }
+                    self.identity=Some(aircraft);
+                    self.identified_object=Some(object);
+                }
+            }
             Notice::Ignore => (),
             Notice::Open => {
                 self.opened = true;
@@ -225,6 +266,7 @@ impl<A: Api> Msfs<A> {
                 if request != id {
                     return;
                 } // Old/cancelled replies never refresh data.
+                if self.binding_catalog.is_some() && self.identity.is_none() {return;}
                 self.pending = None;
                 if self.state != Lifecycle::Running {
                     return;
@@ -245,18 +287,35 @@ impl<A: Api> Msfs<A> {
                     );
                     return;
                 }
-                match normalize(at, values) {
+                if self.identified_object.is_some_and(|bound|bound!=object) {
+                    self.recoverable_end(now,RecoveryReason::SessionChanged,"data did not match the identified aircraft object");return;
+                }
+                let observation=if let Some(binding)=&self.mapping {
+                    let raw=values[..binding.sources.len()].iter().map(|v|v.is_finite().then_some(*v)).collect::<Vec<_>>();
+                    let mut evaluated=binding.evaluate(&raw,0);
+                    for (_,value) in &mut evaluated.rates {if *value==Value::Missing {*value=Value::Failed;}}
+                    self.rate_history.apply(&mut evaluated,at,0,true);
+                    let mut measurements=Measurements::new();
+                    for mut m in evaluated.measurements.iter().copied() {
+                        let derived=binding.mappings.iter().any(|mapping|mapping.quantity.0==m.key.quantity && matches!(mapping.operation,aircraft_bindings::Operation::HeadingRate{..}));
+                        if m.value==Value::Missing && !derived {m.value=Value::Failed;}
+                        measurements.push(m).expect("bounded mappings");
+                    }
+                    Ok(Observation{at_ms:at,state:Lifecycle::Running,measurements})
+                } else {normalize(at,values)};
+                match observation {
                     Ok(o) => {
                         // Every data request targets USER. Only a matching, fresh,
                         // validated reply can bind its resolved object for this session.
                         self.object = Some(object);
-                        self.last_valid = (values[3] == 0.).then_some(at);
+                        let baro=o.measurements.get(Key::primary(Quantity::BarometerInHg)).and_then(|m|match m.value {Value::Valid(v)=>Some(v),_=>None});
+                        let altitude=o.measurements.get(Key::primary(Quantity::IndicatedAltitudeFt)).is_some_and(|m|matches!(m.value,Value::Valid(_)));
+                        self.last_valid=(altitude && baro.is_some()).then_some(at);
                         if let Some((r, sent, Status::Sent)) = self.control_pending {
                             if now.saturating_sub(sent) >= CONFIRM_MS {
                                 self.control_pending = Some((r, sent, Status::Timeout));
                             } else if at >= sent
-                                && (values[2] - f64::from(r.cents) / 100.).abs()
-                                    <= f64::from(READBACK_TOLERANCE)
+                                && baro.is_some_and(|v|(v-f64::from(r.cents)/100.).abs()<=f64::from(READBACK_TOLERANCE))
                             {
                                 self.control_pending = Some((r, sent, Status::Confirmed));
                             }
@@ -298,6 +357,7 @@ impl<A: Api> Msfs<A> {
     }
 }
 impl<A: Api> SimulatorProvider for Msfs<A> {
+    fn aircraft_identity(&self)->Option<&str> {self.identity.as_deref()}
     fn control_before(
         &mut self,
         request: Request,
@@ -377,6 +437,7 @@ impl<A: Api> SimulatorProvider for Msfs<A> {
             self.end(now, "SDK event queue exceeded control budget");
         }
         if self.terminal
+            || self.mapping.as_ref().is_some_and(|b|!b.standard_baro_write())
             || self.state != Lifecycle::Running
             || self.object.is_none()
             || self
@@ -460,7 +521,7 @@ impl<A: Api> SimulatorProvider for Msfs<A> {
             );
         }
         if now.saturating_sub(start) >= 5000
-            && (!self.opened || self.sim.is_none() || self.pause.is_none())
+            && (!self.opened || self.sim.is_none() || self.pause.is_none() || (self.binding_catalog.is_some() && self.identity.is_none()))
         {
             self.recoverable_end(
                 now,
@@ -575,6 +636,7 @@ fn normalize<const N: usize>(at: u64, v: [f64; N]) -> io::Result<Observation> {
 
 #[cfg(all(windows, feature = "msfs"))]
 impl Api for simconnect_native::Connection {
+    fn configure(&mut self,variables:&[(String,String)])->io::Result<()> {self.configure(variables)}
     fn set_baro(&mut self, pressure16: u32) -> io::Result<()> {
         self.set_baro(pressure16)
     }
@@ -609,6 +671,13 @@ pub fn native_notice(e: simconnect_native::Event) -> Notice {
         6 => Notice::Heartbeat {
             request: e.request,
             running: e.code,
+        },
+        7 if (1..=127).contains(&e.detail) => {
+            let bytes=e.values.iter().flat_map(|v|v.to_bits().to_ne_bytes()).take(e.detail as usize).collect::<Vec<_>>();
+            match String::from_utf8(bytes) {
+                Ok(aircraft) if !aircraft.chars().any(char::is_control)=>Notice::Identity{request:e.request,object:e.code,aircraft},
+                _=>Notice::Exception{code:u32::MAX,send:0,index:0},
+            }
         },
         _ => Notice::Exception {
             code: u32::MAX,
@@ -697,11 +766,13 @@ mod tests {
     }
     #[derive(Default)]
     struct Fake {
+        configured:Vec<(String,String)>,
         events: VecDeque<Notice>,
         requests: Vec<(u32, bool)>,
         writes: Vec<u32>,
     }
     impl Api for Fake {
+        fn configure(&mut self,variables:&[(String,String)])->io::Result<()> {self.configured=variables.to_vec();Ok(())}
         fn set_baro(&mut self, value: u32) -> io::Result<()> {
             self.writes.push(value);
             Ok(())
@@ -723,6 +794,58 @@ mod tests {
         ]);
         assert_eq!(m.poll(0).unwrap().state, Lifecycle::Running);
         m
+    }
+    #[test]
+    fn profile_mapping_preserves_the_existing_msfs_units_signs_and_failure_states() {
+        let binding=aircraft_bindings::msfs_standard();binding.validate(false).unwrap();
+        let good=[4520.,4500.,29.92,0.,-5.,20.,0.,350.,0.,360.,0.,-1000.,0.,-3.,63.5,0.];
+        for changed in 0..17 {
+            let mut values=good;
+            if changed<16 {values[changed]=if [3,6,8,10,12,15].contains(&changed){1.}else{f64::NAN};}
+            let old=normalize(20,values).unwrap();
+            let raw=values.map(|v|v.is_finite().then_some(v));let new=binding.evaluate(&raw,0);
+            for expected in old.measurements.iter() {
+                let mut got=new.measurements.get(expected.key).unwrap().value;
+                if got==Value::Missing {got=Value::Failed;}
+                match (expected.value,got) {
+                    (Value::Valid(a),Value::Valid(b))=>assert!((a-b).abs()<1e-9,"{:?}",expected.key),
+                    (a,b)=>assert_eq!(a,b,"{:?}",expected.key),
+                }
+            }
+        }
+    }
+    #[test]
+    fn title_selection_handles_data_arriving_first_and_uses_imported_lvar_bindings() {
+        let mut binding=aircraft_bindings::msfs_standard();binding.identifiers=vec!["Fixture Add-on".into()];
+        if let aircraft_bindings::Reader::SimVar{name,..}=&mut binding.sources[7].reader {*name="L:FIXTURE_IAS".into();}
+        let mut m=Msfs::with_bindings(Fake::default(),vec![binding]).unwrap();
+        m.api.events.extend([Notice::Open,Notice::System{event:1,value:1},Notice::System{event:2,value:0}]);
+        m.poll(0);let id=m.pending.unwrap().0;
+        let values=[4520.,4500.,29.92,0.,-5.,20.,0.,350.,0.,180.,0.,-1000.,0.,-3.,63.5,0.];
+        m.api.events.extend([Notice::Data{request:id,object:1,values},Notice::Identity{request:id,object:1,aircraft:"Fixture Add-on".into()}]);
+        assert!(m.poll(20).is_none());
+        assert_eq!(m.api.configured[7].0,"L:FIXTURE_IAS");
+        assert_eq!(m.aircraft_identity(),Some("Fixture Add-on"));
+        let id=m.pending.unwrap().0;m.api.events.push_back(Notice::Data{request:id,object:1,values});
+        let o=m.poll(40).unwrap();
+        assert_eq!(o.measurements.get(Key::primary(Quantity::IndicatedAirspeedKt)).unwrap().value,Value::Valid(350.));
+        let id=m.pending.unwrap().0;m.api.events.push_back(Notice::Identity{request:id,object:1,aircraft:"Another aircraft".into()});
+        assert_eq!(m.poll(60).unwrap().state,Lifecycle::Disconnected);
+        assert_eq!(m.recovery_reason(),Some(RecoveryReason::SessionChanged));
+    }
+    #[test]
+    fn configured_standard_profile_preserves_primary_baro_but_custom_readers_grant_no_writes() {
+        for custom in [false,true] {
+            let mut binding=aircraft_bindings::msfs_standard();binding.identifiers=vec!["Fixture".into()];
+            if custom {if let aircraft_bindings::Reader::SimVar{name,..}=&mut binding.sources[2].reader {*name="L:ADDON_QNH".into();}}
+            let mut m=Msfs::with_bindings(Fake::default(),vec![binding]).unwrap();
+            m.api.events.extend([Notice::Open,Notice::System{event:1,value:1},Notice::System{event:2,value:0}]);m.poll(0);
+            let id=m.pending.unwrap().0;m.api.events.push_back(Notice::Identity{request:id,object:1,aircraft:"Fixture".into()});m.poll(20);
+            let id=m.pending.unwrap().0;m.api.events.push_back(Notice::Data{request:id,object:1,values:[4520.,4500.,29.92,0.,-5.,20.,0.,350.,0.,180.,0.,-1000.,0.,-3.,63.5,0.]});m.poll(40);
+            m.enable_controls(77).unwrap();
+            let result=m.control(Request{session:77,id:1,channel:0,cents:2992,age_ms:0},50);
+            assert_eq!(result.is_ok(),!custom);assert_eq!(m.api.writes.len(),usize::from(!custom));
+        }
     }
     #[test]
     fn simulator_lifecycle_and_exceptions_cancel_pending_controls() {
@@ -1081,7 +1204,7 @@ mod tests {
         m.poll(10);
         assert_eq!(m.poll(9).unwrap().state, Lifecycle::Disconnected);
         let mut m = ready();
-        m.api.events.extend([Notice::Ignore; 64]);
+        m.api.events.extend(std::iter::repeat_n(Notice::Ignore,64));
         assert_eq!(m.poll(20).unwrap().state, Lifecycle::Disconnected);
     }
 }

@@ -32,7 +32,7 @@ try {
         if (-not [Net.IPAddress]::IsLoopback($rfiRemote.Address) -or $rfiPacket.Length -gt 512 -or
             @($rfiPacket | Where-Object { $_ -gt 127 }).Count -gt 0) { $rfiIgnored++; continue }
         $rfiRaw=[Text.Encoding]::ASCII.GetString($rfiPacket)
-        if ($rfiRaw -notmatch '^RFI_DCS[12] ') { $rfiIgnored++; continue }
+        if ($rfiRaw -notmatch '^RFI_DCS[1234] ') { $rfiIgnored++; continue }
         $rfiLine=([ordered]@{capture_utc_ms=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds();packet=$rfiRaw} | ConvertTo-Json -Compress)
         $rfiSize=[Text.Encoding]::UTF8.GetByteCount($rfiLine)+2
         if ($rfiBytes+$rfiSize -gt $MaxBytes) { break }

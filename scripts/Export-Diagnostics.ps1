@@ -8,7 +8,7 @@ New-Item -ItemType Directory -Path $rfiStage | Out-Null
 try {
     $rfiRelease=Join-Path $PSScriptRoot 'release-info.json'
     if (Test-Path -LiteralPath $rfiRelease -PathType Leaf) { Copy-Item -LiteralPath $rfiRelease -Destination $rfiStage }
-    foreach ($rfiName in @('settings.json','device.json','last-message.txt')) {
+    foreach ($rfiName in @('settings.json','device.json','last-message.txt','dcs-setup.txt')) {
         $rfiFile = Join-Path $rfiData $rfiName
         if (Test-Path -LiteralPath $rfiFile -PathType Leaf) { Copy-Item -LiteralPath $rfiFile -Destination $rfiStage }
     }

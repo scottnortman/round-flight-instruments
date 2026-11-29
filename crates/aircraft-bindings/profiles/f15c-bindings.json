@@ -1,0 +1,155 @@
+{
+  "identifiers": [
+    "F-15C"
+  ],
+  "sources": [
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "pitch"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "bank"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "ias"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "magnetic_heading"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "vsi"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "msl"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "mach"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "slip"
+      }
+    },
+    {
+      "reader": {
+        "kind": "dcs_export",
+        "name": "true_heading"
+      }
+    }
+  ],
+  "mappings": [
+    {
+      "quantity": "pitch_deg",
+      "operation": {
+        "kind": "linear",
+        "input": 0,
+        "factor": 57.29577951308232,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "roll_deg",
+      "operation": {
+        "kind": "linear",
+        "input": 1,
+        "factor": 57.29577951308232,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "indicated_airspeed_kt",
+      "operation": {
+        "kind": "linear",
+        "input": 2,
+        "factor": 1.9438444924406046,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "magnetic_heading_deg",
+      "operation": {
+        "kind": "linear",
+        "input": 3,
+        "factor": 57.29577951308232,
+        "offset": 0,
+        "wrap": 360
+      }
+    },
+    {
+      "quantity": "vertical_speed_fpm",
+      "operation": {
+        "kind": "linear",
+        "input": 4,
+        "factor": 196.85039370078738,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "sea_level_altitude_ft",
+      "operation": {
+        "kind": "linear",
+        "input": 5,
+        "factor": 3.280839895013123,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "mach_number",
+      "operation": {
+        "kind": "linear",
+        "input": 6,
+        "factor": 1,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "slip_ball",
+      "operation": {
+        "kind": "linear",
+        "input": 7,
+        "factor": 1,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "true_heading_deg",
+      "operation": {
+        "kind": "linear",
+        "input": 8,
+        "factor": 57.29577951308232,
+        "offset": 0,
+        "wrap": 360
+      }
+    },
+    {
+      "quantity": "turn_rate_dps",
+      "operation": {
+        "kind": "heading_rate",
+        "input": 8,
+        "factor": 57.29577951308232
+      }
+    }
+  ],
+  "reference": "DCS native exports; same test.15 geometric MSL and heading-rate model. Experimental, cockpit comparison pending."
+}

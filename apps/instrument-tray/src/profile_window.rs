@@ -1,4 +1,5 @@
 //! Local Win32 profile editor. No Supervisor, serial transport or simulator API is used.
+use crate::aircraft_scan::Scan;
 use aircraft_profiles::{
     preview::{self, Sample},
     store::{self, Store},
@@ -11,14 +12,16 @@ use std::{
     mem::size_of,
     path::PathBuf,
     ptr::{null, null_mut},
+    sync::mpsc::{self, Receiver, TryRecvError},
 };
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::{Com::CoCreateGuid, LibraryLoader::*},
+    System::{Com::*, LibraryLoader::*},
     UI::{
         Controls::{Dialogs::*, BST_CHECKED, BST_UNCHECKED, EM_LIMITTEXT},
         Input::KeyboardAndMouse::EnableWindow,
+        Shell::*,
         WindowsAndMessaging::*,
     },
 };
@@ -39,6 +42,10 @@ const PREVIEW: u16 = 16;
 const CLOSE: u16 = 17;
 const APPLY: u16 = 18;
 const DEFAULTS: u16 = 19;
+const AUTOMATIC: u16 = 21;
+const SCAN: u16 = 22;
+const SCAN_FOLDER: u16 = 23;
+const SCAN_TIMER: usize = 1;
 const NAME: u16 = 30;
 const SIM: u16 = 31;
 const PACKAGE: u16 = 32;
@@ -73,6 +80,34 @@ const GAUGES: [Instrument; 8] = [
 ];
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
+}
+pub(crate) unsafe fn choose_folder(owner: HWND, title: &str) -> io::Result<Option<PathBuf>> {
+    let initialized = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+    if initialized < 0 {
+        return Err(io::Error::other("Cannot open the folder chooser."));
+    }
+    let title = wide(title);
+    let mut display = [0u16; 260];
+    let mut info: BROWSEINFOW = std::mem::zeroed();
+    info.hwndOwner = owner;
+    info.pszDisplayName = display.as_mut_ptr();
+    info.lpszTitle = title.as_ptr();
+    info.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_EDITBOX | BIF_NONEWFOLDERBUTTON;
+    let item = SHBrowseForFolderW(&info);
+    let result = if item.is_null() {
+        Ok(None)
+    } else {
+        let ok = SHGetPathFromIDListW(item, display.as_mut_ptr());
+        CoTaskMemFree(item.cast());
+        if ok == 0 {
+            Err(io::Error::other("Choose a local folder."))
+        } else {
+            let n = display.iter().position(|v| *v == 0).unwrap_or(display.len());
+            Ok(Some(PathBuf::from(String::from_utf16_lossy(&display[..n]))))
+        }
+    };
+    CoUninitialize();
+    result
 }
 fn default_root() -> io::Result<PathBuf> {
     Ok(PathBuf::from(
@@ -121,9 +156,11 @@ struct Editor {
     preview_ready: bool,
     preview_stale: bool,
     units: &'static str,
+    scan: Option<Scan>,
+    scan_result: Option<Receiver<io::Result<store::DiscoveryResult>>>,
 }
 impl Editor {
-    fn new(root: PathBuf, standalone: bool) -> io::Result<Self> {
+    fn new(root: PathBuf, standalone: bool, scan: Option<Scan>) -> io::Result<Self> {
         Ok(Self {
             hwnd: null_mut(),
             store: Store::open(root)?,
@@ -141,6 +178,8 @@ impl Editor {
             preview_ready: false,
             preview_stale: true,
             units: "",
+            scan,
+            scan_result: None,
         })
     }
     unsafe fn ctl(&self, id: u16) -> HWND {
@@ -246,7 +285,12 @@ impl Editor {
         );
         let title = self.control("STATIC", "Aircraft profiles", 0, 22, 18, 520, 36, 0);
         SendMessageW(title, WM_SETFONT, self.heading_font as usize, 1);
-        self.control("STATIC","Create aircraft-specific instrument settings and preview all eight screens. Save a profile, then Use on connected board. Manual selection; check tray Status for delivery confirmation.",0,22,61,1150,38,0);
+        let intro = match self.scan.as_ref().map(|scan| scan.simulator) {
+            Some(Simulator::Dcs) => "Gauges follow your DCS aircraft automatically. Scan aircraft if you want to save or customize a profile.",
+            Some(Simulator::Msfs2020) => "Gauges follow your MSFS 2020 aircraft automatically. Scan aircraft if you want to save or customize a profile.",
+            _ => "Select a saved profile or import a profile to edit its gauge settings and preview.",
+        };
+        self.control("STATIC",intro,0,22,61,1150,38,0);
         self.label("Saved profiles", 22, 111, 225);
         self.control(
             "LISTBOX",
@@ -255,10 +299,11 @@ impl Editor {
             22,
             138,
             225,
-            459,
+            if self.scan.is_some() { 368 } else { 417 },
             WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32,
         );
         for (id, text, x, y, w) in [
+            (AUTOMATIC, "Match aircraft automatically", 22, 571, 225),
             (NEW, "New", 22, 613, 106),
             (DUPLICATE, "Duplicate", 140, 613, 107),
             (IMPORT, "Import…", 22, 655, 106),
@@ -266,7 +311,7 @@ impl Editor {
             (SAVE, "Save profile", 280, 707, 142),
             (PREVIEW, "Update preview", 437, 707, 153),
             (CLOSE, "Close", 605, 707, 75),
-            (APPLY, "Use on connected board", 726, 707, 245),
+            (APPLY, "Use selected profile", 726, 707, 245),
             (DEFAULTS, "Use defaults", 988, 707, 190),
         ] {
             self.control(
@@ -280,6 +325,14 @@ impl Editor {
                 WS_TABSTOP | BS_PUSHBUTTON as u32,
             );
         }
+        if self.scan.is_some() {
+            for (id, label, x, width) in [
+                (SCAN, "Scan aircraft", 22, 108),
+                (SCAN_FOLDER, "Scan folder...", 140, 107),
+            ] {
+                self.control("BUTTON", label, id, x, 523, width, 34, WS_TABSTOP | BS_PUSHBUTTON as u32);
+            }
+        }
         self.label("Profile name", 280, 111, 400);
         self.edit(NAME, 280, 134, 400, 100);
         self.label("Simulator", 280, 176, 400);
@@ -288,15 +341,15 @@ impl Editor {
             &[
                 "MSFS 2020",
                 "MSFS 2024 (future adapter)",
-                "DCS World (future adapter)",
+                "DCS World (live, read-only)",
             ],
             280,
             198,
             400,
         );
-        self.label("Exact aircraft package / add-on", 280, 239, 400);
+        self.label("Aircraft package / add-on", 280, 239, 400);
         self.edit(PACKAGE, 280, 261, 400, 160);
-        self.label("Exact aircraft variant", 280, 302, 400);
+        self.label("Aircraft variant", 280, 302, 400);
         self.edit(VARIANT, 280, 324, 400, 160);
         self.label("Profile UUID / saved revision", 280, 365, 400);
         let id = self.control(
@@ -591,6 +644,73 @@ impl Editor {
             IDYES=>match self.save(){Ok(())=>true,Err(e)=>{self.status(&e.to_string());false}},IDNO=>true,_=>false,
         }
     }
+    unsafe fn start_scan(&mut self, browse: bool) -> io::Result<()> {
+        if self.scan_result.is_some() { return Ok(()); }
+        let Some(scan) = &self.scan else { return Ok(()); };
+        let folder = if browse {
+            let title = if scan.simulator == Simulator::Dcs {
+                "Select the DCS World game folder containing Mods"
+            } else {
+                "Select the MSFS 2020 Packages folder containing Official and Community"
+            };
+            let Some(folder) = choose_folder(self.hwnd, title)? else { return Ok(()); };
+            Some(folder)
+        } else {
+            None
+        };
+        let root = self.store.root().to_owned();
+        let scan = Scan { simulator: scan.simulator, dcs_saved_games: scan.dcs_saved_games.clone() };
+        let (sender, receiver) = mpsc::channel();
+        if SetTimer(self.hwnd, SCAN_TIMER, 100, None) == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let thread = std::thread::Builder::new().spawn(move || {
+            let result = scan.discover(folder, uuid).and_then(|profiles| {
+                Store::open(root)?.add_discovered(profiles)
+            });
+            let _ = sender.send(result);
+        });
+        if let Err(error) = thread {
+            KillTimer(self.hwnd, SCAN_TIMER);
+            return Err(error);
+        }
+        self.scan_result = Some(receiver);
+        EnableWindow(self.ctl(SCAN), 0);
+        EnableWindow(self.ctl(SCAN_FOLDER), 0);
+        self.status("Scanning installed aircraft...");
+        Ok(())
+    }
+    unsafe fn finish_scan(&mut self) -> io::Result<()> {
+        let Some(receiver) = &self.scan_result else { return Ok(()); };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return Ok(()),
+            Err(TryRecvError::Disconnected) => Err(io::Error::other("Aircraft scan stopped unexpectedly.")),
+        };
+        self.scan_result = None;
+        KillTimer(self.hwnd, SCAN_TIMER);
+        EnableWindow(self.ctl(SCAN), 1);
+        EnableWindow(self.ctl(SCAN_FOLDER), 1);
+        self.reload_catalog()?;
+        self.select_current();
+        let found = result?;
+        if found.added + found.existing + found.skipped == 0 {
+            self.status("No aircraft found. Use Scan folder to choose the simulator installation.");
+        } else if found.skipped > 0 {
+            self.status(&format!("Added {} profiles. {} already covered. The catalog is full, so {} were skipped.", found.added, found.existing, found.skipped));
+        } else {
+            if self.revision.is_none() && !self.dirty {
+                if let Some(profile) = self.catalog.iter().find(|profile| {
+                    self.scan.as_ref().is_some_and(|scan| scan.simulator == profile.aircraft.simulator)
+                }).cloned() {
+                    self.load(profile);
+                    self.render_preview()?;
+                }
+            }
+            self.status(&format!("Added {} profiles. {} already covered. Select an aircraft to use its profile.", found.added, found.existing));
+        }
+        Ok(())
+    }
     unsafe fn mark_preview_stale(&mut self) {
         self.preview_stale = true;
         self.set(UNITS, &format!("Preview needs update. {}", self.units));
@@ -599,8 +719,8 @@ impl Editor {
         let (first, second, units) = match self.gauge {
             Instrument::Airspeed => (
                 "Indicated airspeed (KIAS)",
-                "",
-                "Knots indicated. Colored arcs appear only with verified limits.",
+                "Mach (optional preview)",
+                "IAS in knots; optional Mach readout. F-15C: 1,000 KIAS dial, no light-aircraft arcs.",
             ),
             Instrument::Attitude => (
                 "Pitch (degrees)",
@@ -648,6 +768,7 @@ impl Editor {
         let sample = Sample::defaults(self.gauge);
         self.set(SAMPLE_A, &sample.first.to_string());
         self.set(SAMPLE_B, &sample.second.to_string());
+        if self.gauge == Instrument::Airspeed { self.set(SAMPLE_B, ""); }
     }
     unsafe fn render_preview(&mut self) -> io::Result<()> {
         self.mark_preview_stale();
@@ -661,12 +782,16 @@ impl Editor {
         } else {
             0.
         };
-        preview::render(
+        let mach = if self.gauge == Instrument::Airspeed && !self.get(SAMPLE_B).trim().is_empty() {
+            Some(self.number(SAMPLE_B, "Mach preview")?)
+        } else { None };
+        preview::render_with_mach(
             &p.gauges,
             self.gauge,
             Sample { first, second },
             &mut self.pixels,
             480,
+            mach,
         )?;
         for (out, &pixel) in self.dib.iter_mut().zip(&self.pixels) {
             *out = ((((pixel >> 11) & 31) as u32 * 255 / 31) << 16)
@@ -735,15 +860,24 @@ impl Editor {
         match id {
             SAVE if notification == BN_CLICKED as u16 => self.save()?,
             APPLY if notification == BN_CLICKED as u16 => {
-                self.save()?;
-                if self.draft.aircraft.simulator!=Simulator::Msfs2020 {return Err(io::Error::other("Live delivery currently supports MSFS 2020 profiles."));}
+                if self.dirty || self.revision.is_none() { self.save()?; }
+                self.draft.live()?;
                 self.store.set_active(&self.draft)?;
-                self.status("Selected for live delivery. The tray app will reconnect; check Status for board confirmation. Select the matching aircraft manually.");
+                if self.draft.bindings.as_ref().is_some_and(|b| !b.identifiers.is_empty()) {
+                    self.status("Preferred profile saved for this aircraft. Other aircraft still match automatically. Check tray Status for board confirmation.");
+                } else {
+                    self.status("Display profile selected manually. Check tray Status for board confirmation.");
+                }
             }
             DEFAULTS if notification == BN_CLICKED as u16 => {
                 self.store.clear_active()?;
                 self.status("Default gauges selected. The tray app will reconnect and clear the live profile.");
             }
+            AUTOMATIC if notification == BN_CLICKED as u16 => {
+                self.store.set_automatic()?;
+                self.status("Gauges now follow the current aircraft. The tray uses a matching saved profile or the bundled defaults.");
+            }
+            SCAN | SCAN_FOLDER if notification == BN_CLICKED as u16 => self.start_scan(id == SCAN_FOLDER)?,
             PREVIEW if notification == BN_CLICKED as u16 => {
                 self.render_preview()?;
                 self.status(
@@ -940,6 +1074,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                         return state.command((w & 0xffff) as u16, ((w >> 16) & 0xffff) as u16)
                     }
                     WM_CLOSE => return Ok(state.confirm_changes()),
+                    WM_TIMER if w == SCAN_TIMER => state.finish_scan()?,
                     WM_PAINT => state.paint(),
                     _ => return Ok(false),
                 }
@@ -970,10 +1105,10 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
     DefWindowProcW(hwnd, message, w, l)
 }
 
-pub fn open(root: PathBuf, owner: HWND, standalone: bool) -> io::Result<HWND> {
+pub fn open(root: PathBuf, owner: HWND, standalone: bool, scan: Option<Scan>) -> io::Result<HWND> {
     // SAFETY: window class/static callback and window-owned state outlive all calls.
     unsafe {
-        let editor = Editor::new(root, standalone)?;
+        let editor = Editor::new(root, standalone, scan)?;
         // Scope ownership by storage root so an isolated preview cannot reuse
         // a real profile window belonging to another data directory/process.
         let mut hash = 0xcbf29ce484222325u64;
@@ -1039,7 +1174,7 @@ pub fn open(root: PathBuf, owner: HWND, standalone: bool) -> io::Result<HWND> {
     }
 }
 pub fn standalone(root: Option<PathBuf>) -> io::Result<()> {
-    let hwnd = open(root.map_or_else(default_root, Ok)?, null_mut(), true)?;
+    let hwnd = open(root.map_or_else(default_root, Ok)?, null_mut(), true, None)?;
     let mut pid = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);

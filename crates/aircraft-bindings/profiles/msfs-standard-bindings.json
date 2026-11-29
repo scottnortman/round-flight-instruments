@@ -1,0 +1,247 @@
+{
+  "identifiers": [],
+  "sources": [
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "INDICATED ALTITUDE",
+        "unit": "feet"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "PRESSURE ALTITUDE",
+        "unit": "feet"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "KOHLSMAN SETTING HG:1",
+        "unit": "inHg"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "PARTIAL PANEL ALTIMETER",
+        "unit": "enum"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "ATTITUDE INDICATOR PITCH DEGREES",
+        "unit": "degrees"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "ATTITUDE INDICATOR BANK DEGREES",
+        "unit": "degrees"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "PARTIAL PANEL ATTITUDE",
+        "unit": "enum"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "AIRSPEED INDICATED",
+        "unit": "knots"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "PARTIAL PANEL AIRSPEED",
+        "unit": "enum"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "PLANE HEADING DEGREES MAGNETIC",
+        "unit": "degrees"
+      },
+      "range": [
+        0,
+        360
+      ]
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "PARTIAL PANEL HEADING",
+        "unit": "enum"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "VERTICAL SPEED",
+        "unit": "feet per minute"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "PARTIAL PANEL VERTICAL VELOCITY",
+        "unit": "enum"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "TURN INDICATOR RATE",
+        "unit": "degrees per second"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "TURN COORDINATOR BALL",
+        "unit": "position 128"
+      }
+    },
+    {
+      "reader": {
+        "kind": "sim_var",
+        "name": "PARTIAL PANEL TURN COORDINATOR",
+        "unit": "enum"
+      }
+    }
+  ],
+  "mappings": [
+    {
+      "quantity": "indicated_altitude_ft",
+      "operation": {
+        "kind": "linear",
+        "input": 0,
+        "factor": 1,
+        "offset": 0
+      },
+      "failure": {
+        "input": 3,
+        "healthy": 0
+      }
+    },
+    {
+      "quantity": "pressure_altitude_ft",
+      "operation": {
+        "kind": "linear",
+        "input": 1,
+        "factor": 1,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "barometer_inhg",
+      "operation": {
+        "kind": "linear",
+        "input": 2,
+        "factor": 1,
+        "offset": 0
+      }
+    },
+    {
+      "quantity": "pitch_deg",
+      "operation": {
+        "kind": "linear",
+        "input": 4,
+        "factor": -1,
+        "offset": 0
+      },
+      "failure": {
+        "input": 6,
+        "healthy": 0
+      }
+    },
+    {
+      "quantity": "roll_deg",
+      "operation": {
+        "kind": "linear",
+        "input": 5,
+        "factor": -1,
+        "offset": 0
+      },
+      "failure": {
+        "input": 6,
+        "healthy": 0
+      }
+    },
+    {
+      "quantity": "indicated_airspeed_kt",
+      "operation": {
+        "kind": "linear",
+        "input": 7,
+        "factor": 1,
+        "offset": 0
+      },
+      "failure": {
+        "input": 8,
+        "healthy": 0
+      }
+    },
+    {
+      "quantity": "magnetic_heading_deg",
+      "operation": {
+        "kind": "linear",
+        "input": 9,
+        "factor": 1,
+        "offset": 0,
+        "wrap": 360
+      },
+      "failure": {
+        "input": 10,
+        "healthy": 0
+      }
+    },
+    {
+      "quantity": "vertical_speed_fpm",
+      "operation": {
+        "kind": "linear",
+        "input": 11,
+        "factor": 1,
+        "offset": 0
+      },
+      "failure": {
+        "input": 12,
+        "healthy": 0
+      }
+    },
+    {
+      "quantity": "turn_rate_dps",
+      "operation": {
+        "kind": "linear",
+        "input": 13,
+        "factor": 1,
+        "offset": 0
+      },
+      "failure": {
+        "input": 15,
+        "healthy": 0
+      }
+    },
+    {
+      "quantity": "slip_ball",
+      "operation": {
+        "kind": "linear",
+        "input": 14,
+        "factor": 0.007874015748031496,
+        "offset": 0
+      },
+      "failure": {
+        "input": 15,
+        "healthy": 0
+      }
+    }
+  ],
+  "reference": "MSFS 2020 SimConnect six-pack definition; preserves test.15 units, signs, failure variables and primary barometer command scope."
+}

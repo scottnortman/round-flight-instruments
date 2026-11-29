@@ -5,6 +5,8 @@ mod supervisor;
 mod windows;
 #[cfg(windows)]
 mod profile_window;
+#[cfg(windows)]
+mod aircraft_scan;
 fn main() {
     #[cfg(windows)]
     {

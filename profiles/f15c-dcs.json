@@ -1,0 +1,214 @@
+{
+  "schema_version": 2,
+  "profile_uuid": "00000000-0000-4000-8000-000000000161",
+  "revision": 1,
+  "name": "F-15C Flaming Cliffs",
+  "aircraft": {
+    "simulator": "dcs",
+    "package": "F-15C",
+    "variant": "stock"
+  },
+  "gauges": {
+    "airspeed": {
+      "full_scale_kias": 1000,
+      "scale": "linear",
+      "limits": null,
+      "limits_reference": ""
+    },
+    "altimeter": {
+      "altitude_unit": "feet",
+      "pressure_unit": "inhg"
+    },
+    "attitude": {
+      "angle_unit": "degrees"
+    },
+    "heading": {
+      "reference": "magnetic"
+    },
+    "turn": {
+      "standard_rate_deg_per_sec": 3
+    },
+    "vertical_speed": {
+      "full_scale_fpm": 6000
+    }
+  },
+  "bindings": {
+    "identifiers": [
+      "F-15C"
+    ],
+    "sources": [
+      {
+        "reader": {
+          "kind": "dcs_export",
+          "name": "pitch"
+        }
+      },
+      {
+        "reader": {
+          "kind": "dcs_export",
+          "name": "bank"
+        }
+      },
+      {
+        "reader": {
+          "kind": "dcs_export",
+          "name": "ias"
+        }
+      },
+      {
+        "reader": {
+          "kind": "dcs_export",
+          "name": "magnetic_heading"
+        }
+      },
+      {
+        "reader": {
+          "kind": "dcs_export",
+          "name": "vsi"
+        }
+      },
+      {
+        "reader": {
+          "kind": "dcs_export",
+          "name": "msl"
+        }
+      },
+      {
+        "reader": {
+          "kind": "dcs_export",
+          "name": "mach"
+        }
+      },
+      {
+        "reader": {
+          "kind": "dcs_export",
+          "name": "slip"
+        }
+      },
+      {
+        "reader": {
+          "kind": "dcs_export",
+          "name": "true_heading"
+        }
+      },
+      {
+        "reader": {
+          "kind": "dcs_export",
+          "name": "atmosphere_pressure"
+        },
+        "range": [508, 889]
+      }
+    ],
+    "mappings": [
+      {
+        "quantity": "pitch_deg",
+        "operation": {
+          "kind": "linear",
+          "input": 0,
+          "factor": 57.29577951308232,
+          "offset": 0
+        }
+      },
+      {
+        "quantity": "roll_deg",
+        "operation": {
+          "kind": "linear",
+          "input": 1,
+          "factor": 57.29577951308232,
+          "offset": 0
+        }
+      },
+      {
+        "quantity": "indicated_airspeed_kt",
+        "operation": {
+          "kind": "linear",
+          "input": 2,
+          "factor": 1.9438444924406046,
+          "offset": 0
+        }
+      },
+      {
+        "quantity": "magnetic_heading_deg",
+        "operation": {
+          "kind": "linear",
+          "input": 3,
+          "factor": 57.29577951308232,
+          "offset": 0,
+          "wrap": 360
+        }
+      },
+      {
+        "quantity": "vertical_speed_fpm",
+        "operation": {
+          "kind": "linear",
+          "input": 4,
+          "factor": 196.85039370078738,
+          "offset": 0
+        }
+      },
+      {
+        "quantity": "sea_level_altitude_ft",
+        "operation": {
+          "kind": "linear",
+          "input": 5,
+          "factor": 3.280839895013123,
+          "offset": 0
+        }
+      },
+      {
+        "quantity": "mach_number",
+        "operation": {
+          "kind": "linear",
+          "input": 6,
+          "factor": 1,
+          "offset": 0
+        }
+      },
+      {
+        "quantity": "slip_ball",
+        "operation": {
+          "kind": "linear",
+          "input": 7,
+          "factor": 1,
+          "offset": 0
+        }
+      },
+      {
+        "quantity": "true_heading_deg",
+        "operation": {
+          "kind": "linear",
+          "input": 8,
+          "factor": 57.29577951308232,
+          "offset": 0,
+          "wrap": 360
+        }
+      },
+      {
+        "quantity": "turn_rate_dps",
+        "operation": {
+          "kind": "heading_rate",
+          "input": 8,
+          "factor": 57.29577951308232
+        }
+      },
+      {
+        "quantity": "atmosphere_reference_inhg",
+        "operation": {
+          "kind": "linear",
+          "input": 9,
+          "factor": 0.03937007874015748,
+          "offset": 0
+        }
+      },
+      {
+        "quantity": "pressure_altitude_ft",
+        "operation": {
+          "kind": "standard_pressure_altitude",
+          "msl_m": 5,
+          "reference_mmhg": 9
+        }
+      }
+    ],
+    "reference": "DCS native exports. Pressure altitude estimated from atmosphere reference pressure and geometric height using U.S. Standard Atmosphere 1976. Cockpit barometer setting unavailable."
+  }
+}

@@ -5,6 +5,7 @@ edition = "2021"
 license = "Apache-2.0"
 
 [dependencies]
+aircraft-bindings = { path = "../../crates/aircraft-bindings" }
 simulator-link = { path = "../../crates/simulator-link" }
 simconnect-native = { path = "../../crates/simconnect-native", optional = true }
 

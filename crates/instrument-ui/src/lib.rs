@@ -52,8 +52,12 @@ pub struct Snapshot {
     pub center_pressed: bool,
     pub selected: Instrument,
     pub altitude: Reading,
+    /// Explicit geometric MSL export; never apply pressure correction or show QNH.
+    pub altitude_is_msl: bool,
+    pub atmosphere_reference: Option<Reading>,
     pub pressure_altitude: Reading,
     pub ias: Reading,
+    pub mach: Option<Reading>,
     pub heading: Reading,
     pub vsi: Reading,
     pub pitch: Reading,
@@ -66,12 +70,13 @@ impl Snapshot {
     /// Only the pressure/altitude inputs govern this editor, even if another
     /// component of the Combined panel is unavailable.
     pub fn baro_editor_visible(self)->bool {
-        self.editor.is_some() && self.menu.is_none() && self.calibration.is_none()
+        !self.altitude_is_msl && self.atmosphere_reference.is_none()
+            && self.editor.is_some() && self.menu.is_none() && self.calibration.is_none()
             && matches!(self.selected,Instrument::Altimeter|Instrument::Consolidated)
             && self.model().indicated_ft.is_some()
     }
     fn consolidated_quality(self) -> Quality {
-        let qualities = [self.model().quality, self.airspeed_model().quality,
+        let qualities = [self.model().quality, self.airspeed_quality(),
             self.attitude_model().quality, self.heading_model().quality,
             self.turn_model().quality(), self.vsi_model().quality];
         [Quality::TimingFault, Quality::Failed, Quality::Stale, Quality::Missing]
@@ -94,6 +99,10 @@ impl Snapshot {
             airspeed::model_with_profile(self.ias,self.airspeed_stale_ms(),airspeed::Profile::configured(p,&mut points))
         }else{airspeed::model(self.ias, self.airspeed_stale_ms())}
     }
+    fn airspeed_quality(self) -> Quality {
+        let ias = self.airspeed_model().quality;
+        if ias == Quality::Valid { self.mach.map_or(ias, |r| r.quality) } else { ias }
+    }
     pub fn airspeed_demo_limits(self) -> bool {
         self.gauge_profile.is_none() && self.selected == Instrument::Airspeed && !self.external && !self.imu_bench
     }
@@ -104,6 +113,11 @@ impl Snapshot {
     }
     pub fn model(self) -> altimeter::Altimeter {
         altimeter::model_with_semantics(self.altitude, self.baro_inhg, self.external)
+    }
+    pub fn atmosphere_inhg(self) -> Option<f32> {
+        self.atmosphere_reference.filter(|r| {
+            r.quality == Quality::Valid && r.age_ms.is_some_and(|age| age < 1000)
+        })?.value
     }
     pub fn attitude_model(self) -> attitude::Attitude {
         let mut model = attitude::model_with_limit(self.pitch, self.roll, self.attitude_stale_ms());
@@ -151,7 +165,7 @@ impl Snapshot {
             Instrument::Consolidated => Some(self.consolidated_quality()),
             Instrument::Heading=>Some(self.heading_model().quality),
             Instrument::Vsi=>Some(self.vsi_model().quality),
-            Instrument::Airspeed => Some(self.airspeed_model().quality),
+            Instrument::Airspeed => Some(self.airspeed_quality()),
             Instrument::Altimeter => Some(self.model().quality),
             Instrument::Attitude => Some(self.attitude_model().quality),
             Instrument::Turn => Some(self.turn_model().quality()),
@@ -160,10 +174,10 @@ impl Snapshot {
     pub fn displayed_age_ms(self) -> Option<u64> {
         match self.selected {
             Instrument::Debug => crate::debug::rows(self).into_iter().filter_map(|(_, r)| r.age_ms).max(),
-            Instrument::Consolidated => [self.altitude, self.ias, self.heading, self.vsi, self.pitch, self.roll, self.turn_rate, self.ball].into_iter().filter_map(|r| r.age_ms).max(),
+            Instrument::Consolidated => [self.altitude, self.ias, self.heading, self.vsi, self.pitch, self.roll, self.turn_rate, self.ball].into_iter().chain(self.mach).filter_map(|r| r.age_ms).max(),
             Instrument::Heading=>self.heading.age_ms,
             Instrument::Vsi=>self.vsi.age_ms,
-            Instrument::Airspeed => self.ias.age_ms,
+            Instrument::Airspeed => self.ias.age_ms.into_iter().chain(self.mach.and_then(|r|r.age_ms)).max(),
             Instrument::Altimeter => self.altitude.age_ms,
             Instrument::Attitude if self.imu_holding() => self.imu_last_good.map(|h| h.age_ms),
             Instrument::Attitude => Some(self.pitch.age_ms?.max(self.roll.age_ms?)),
@@ -176,6 +190,19 @@ impl Snapshot {
         }
     }
     pub fn from_app(app: &App) -> Self {
+        use instrument_core::simulator_link::measurements::Quantity;
+        let indicated = app.altimeter_reading(app.now_ms());
+        let msl = app.external_quantity(Quantity::SeaLevelAltitudeFt, app.now_ms());
+        // Only an explicitly supplied MSL field can select this display. Never
+        // replace a failed/stale cockpit indication with a different reference.
+        let atmosphere_reference = app.external_quantity(Quantity::AtmosphereReferenceInHg, app.now_ms())
+            .filter(|_| indicated.age_ms.is_none());
+        let pressure = atmosphere_reference.and_then(|_| {
+            app.external_quantity(Quantity::PressureAltitudeFt, app.now_ms())
+                .filter(|r| r.quality == Quality::Valid || r.quality == Quality::Failed)
+        });
+        let fallback = indicated.age_ms.is_none().then(|| pressure.or(msl)).flatten();
+        let altitude_is_msl = pressure.is_none() && fallback.is_some();
         let mut snapshot = Self {
             device: instrument_core::device::Info::default(),
             imu_bench: app.imu_bench(),
@@ -198,9 +225,12 @@ impl Snapshot {
             center_pressed: false,
             editor: None,
             selected: app.selected(),
-            altitude: app.altimeter_reading(app.now_ms()),
+            altitude: fallback.unwrap_or(indicated),
+            altitude_is_msl,
+            atmosphere_reference,
             pressure_altitude: app.reading(Field::PressureAltitudeFt, app.now_ms()),
             ias: app.reading(Field::IasKt, app.now_ms()),
+            mach: app.external_quantity(Quantity::MachNumber, app.now_ms()),
             heading: app.reading(Field::HeadingDeg,app.now_ms()),
             vsi: app.reading(Field::VsiFpm,app.now_ms()),
             pitch: app.reading(Field::PitchDeg, app.now_ms()),
@@ -224,6 +254,9 @@ impl Snapshot {
             snapshot.baro_quality = Quality::Valid;
             snapshot.source_label = if frame.using_imu { "DEMO IMU" } else { "DEMO AUTO" };
             snapshot.altitude = frame.readings[Field::PressureAltitudeFt as usize];
+            snapshot.altitude_is_msl = false;
+            snapshot.atmosphere_reference = None;
+            snapshot.mach = None;
             snapshot.pressure_altitude = snapshot.altitude;
             snapshot.ias = frame.readings[Field::IasKt as usize];
             snapshot.heading = frame.readings[Field::HeadingDeg as usize];
@@ -237,6 +270,13 @@ impl Snapshot {
         snapshot
     }
     pub fn aged(mut self, elapsed_ms: u64) -> Self {
+        if let Some(reference) = &mut self.atmosphere_reference {
+            reference.age_ms = reference.age_ms.map(|age| age.saturating_add(elapsed_ms));
+            if reference.quality == Quality::Valid && reference.age_ms.is_none_or(|age| age >= 1000) {
+                reference.value = None;
+                reference.quality = Quality::Stale;
+            }
+        }
         self.pressure_altitude.age_ms = self.pressure_altitude.age_ms.map(|a| a.saturating_add(elapsed_ms));
         if self.pressure_altitude.quality == Quality::Valid
             && self.pressure_altitude.age_ms.is_none_or(|a| a >= 1000) {
@@ -249,6 +289,13 @@ impl Snapshot {
             if r.quality==Quality::Valid && r.age_ms.is_none_or(|age|age>=ttl) {r.value=None;r.quality=Quality::Stale;}
         }
         self.ias.age_ms = self.ias.age_ms.map(|age| age.saturating_add(elapsed_ms));
+        if let Some(mach) = &mut self.mach {
+            mach.age_ms = mach.age_ms.map(|age| age.saturating_add(elapsed_ms));
+            if mach.quality == Quality::Valid && mach.age_ms.is_none_or(|a| a >= 500) {
+                mach.value = None;
+                mach.quality = Quality::Stale;
+            }
+        }
         if self.ias.quality == Quality::Valid
             && self.ias.age_ms.is_none_or(|age| age >= self.airspeed_stale_ms()) {
             self.ias.value = None;
@@ -317,8 +364,11 @@ impl Snapshot {
             return self.vsi_model().fpm.map(|_|self.vsi_stale_ms().saturating_sub(self.vsi.age_ms.unwrap_or(self.vsi_stale_ms())));
         }
         if self.selected == Instrument::Airspeed {
-            return self.airspeed_model().ias_kt.map(|_| self.airspeed_stale_ms()
+            let ias = self.airspeed_model().ias_kt.map(|_| self.airspeed_stale_ms()
                 .saturating_sub(self.ias.age_ms.unwrap_or(self.airspeed_stale_ms())));
+            let mach = self.mach.filter(|r| crate::airspeed::mach_value(*r).is_some())
+                .map(|r| 500u64.saturating_sub(r.age_ms.unwrap_or(500)));
+            return ias.into_iter().chain(mach).min();
         }
         if self.selected == Instrument::Attitude {
             // Explicit bench hold policy: numerical age stays observable, but
@@ -352,16 +402,55 @@ impl Snapshot {
             .then(|| 1000u64.saturating_sub(self.altitude.age_ms.unwrap_or(1000)));
         let baro = (self.external && self.baro_inhg.is_finite() && (28.1..=31.).contains(&self.baro_inhg))
             .then(|| 1000u64.saturating_sub(self.baro_age_ms.unwrap_or(1000)));
-        match (altitude, baro) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
+        let atmosphere = self.atmosphere_inhg().and_then(|_| self.atmosphere_reference?.age_ms)
+            .map(|age| 1000u64.saturating_sub(age));
+        altitude.into_iter().chain(baro).chain(atmosphere).min()
     }
 }
 
 #[cfg(test)]
 mod six_pack_tests {
     use super::*;
+    #[test]
+    fn f15c_msl_is_explicit_and_never_replaces_an_existing_cockpit_indication() {
+        use instrument_core::{Command, simulator_link::{self, measurements::{Key, Measurement, Measurements, Quantity, Value}}};
+        let mut app = App::new(); app.tick(0);
+        app.apply(Command::SourceExternal2(simulator_link::Provider::Dcs, 7)).unwrap();
+        let mut readings = Measurements::new();
+        for (q,v) in [(Quantity::SeaLevelAltitudeFt,10000.), (Quantity::MachNumber,1.25), (Quantity::IndicatedAirspeedKt,450.)] {
+            readings.push(Measurement {key:Key::primary(q), value:Value::Valid(v), age_ms:0}).unwrap();
+        }
+        let frame = simulator_link::multi::Frame {session:7, sequence:1, receiver_ms:0, state:simulator_link::Lifecycle::Running, measurements:readings};
+        app.apply(Command::Telemetry2(frame)).unwrap();
+        let s = Snapshot::from_app(&app);
+        assert!(s.altitude_is_msl);
+        assert_eq!(s.model().indicated_ft, Some(10000.));
+        assert!(!s.baro_inhg.is_finite());
+        assert_eq!(s.mach.and_then(airspeed::mach_value), Some(1.25));
+        let stale = s.aged(500);
+        assert_eq!(stale.mach.and_then(airspeed::mach_value), None);
+        assert_eq!(stale.model().indicated_ft, Some(10000.));
+        assert!(s.aged(1000).model().hands_deg.is_none());
+        app.apply(Command::Fault(Field::PressureAltitudeFt,true)).unwrap();
+        assert_eq!(Snapshot::from_app(&app).model().quality,Quality::Failed);
+        app.apply(Command::Fault(Field::PressureAltitudeFt,false)).unwrap();
+        for (q, v) in [(Quantity::PressureAltitudeFt,10854.44), (Quantity::AtmosphereReferenceInHg,28.937)] {
+            readings.push(Measurement {key:Key::primary(q), value:Value::Valid(v), age_ms:0}).unwrap();
+        }
+        app.apply(Command::Telemetry2(simulator_link::multi::Frame {sequence:2, measurements:readings, ..frame})).unwrap();
+        let estimated = Snapshot::from_app(&app);
+        assert!(!estimated.altitude_is_msl);
+        assert_eq!(estimated.model().indicated_ft, Some(10854.44));
+        assert_eq!(estimated.atmosphere_inhg(), Some(28.937));
+        assert!(!estimated.baro_inhg.is_finite());
+        assert!(estimated.aged(1000).atmosphere_inhg().is_none());
+        readings.push(Measurement {key:Key::primary(Quantity::IndicatedAltitudeFt), value:Value::Failed, age_ms:0}).unwrap();
+        app.apply(Command::Telemetry2(simulator_link::multi::Frame {sequence:3, measurements:readings, ..frame})).unwrap();
+        let failed = Snapshot::from_app(&app);
+        assert!(!failed.altitude_is_msl);
+        assert!(failed.atmosphere_reference.is_none());
+        assert!(failed.model().hands_deg.is_none());
+    }
     #[test]
     fn scalar_expiry_uses_selected_quantity_and_preserves_age() {
         let mut app=App::new();app.apply(instrument_core::Command::LevelPreset).unwrap();app.tick(0);
@@ -560,6 +649,7 @@ mod tests {
         assert!(!presentation_healthy(10, 11, 9, 100, 9));
         let s = Snapshot {
                 device: instrument_core::device::Info::default(),
+            altitude_is_msl: false, atmosphere_reference: None, mach: None,
             heading: instrument_core::Reading { value: Some(0.), quality: instrument_core::Quality::Valid, age_ms: Some(0) },
             vsi: instrument_core::Reading { value: Some(0.), quality: instrument_core::Quality::Valid, age_ms: Some(0) },
             ias: instrument_core::Reading { value: Some(120.), quality: instrument_core::Quality::Valid, age_ms: Some(0) },
