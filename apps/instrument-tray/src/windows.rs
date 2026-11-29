@@ -1,6 +1,6 @@
 //! Small Win32 shell. Unsafe calls are confined here; telemetry stays in Rust's
 //! separately supervised connector process and never runs on the window thread.
-use crate::supervisor::{Source, Supervisor};
+use crate::{dashboard, supervisor::{Source, Supervisor}};
 use std::{
     cell::RefCell,
     io,
@@ -16,14 +16,14 @@ use windows_sys::Win32::{
 const CALLBACK: u32 = WM_APP + 1;
 const SHOW_STATUS: u32 = WM_APP + 2;
 thread_local! {static UI:RefCell<Option<Supervisor>>=const {RefCell::new(None)};}
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
-fn message(_hwnd: HWND, text: &str) {
+fn message(hwnd: HWND, text: &str) {
     // SAFETY: both UTF-16 strings remain alive until the modal call returns.
     unsafe {
         MessageBoxW(
-            null_mut(),
+            hwnd,
             wide(text).as_ptr(),
             wide("Round Instruments").as_ptr(),
             MB_OK | MB_ICONINFORMATION,
@@ -36,10 +36,10 @@ unsafe fn notify(hwnd: HWND, action: u32) {
     n.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
     n.hWnd = hwnd;
     n.uID = 1;
-    n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+    n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     n.uCallbackMessage = CALLBACK;
     n.hIcon = LoadIconW(null_mut(), IDI_APPLICATION);
-    let tip = wide("Round Instruments - click for status and settings");
+    let tip = wide("Round Instruments");
     n.szTip[..tip.len()].copy_from_slice(&tip);
     Shell_NotifyIconW(action, &n);
     if action == NIM_ADD {
@@ -131,86 +131,130 @@ unsafe fn choose_dll(hwnd: HWND) -> Option<PathBuf> {
         Some(PathBuf::from(String::from_utf16_lossy(&buffer[..n])))
     }
 }
-fn with_supervisor<T>(action: impl FnOnce(&mut Supervisor) -> T) -> T {
+pub(crate) fn with_supervisor<T>(action: impl FnOnce(&mut Supervisor) -> T) -> T {
     UI.with(|cell| action(cell.borrow_mut().as_mut().expect("UI initialized")))
 }
-unsafe fn menu(hwnd: HWND) {
+unsafe fn submenu(parent: HMENU, label: &str) -> HMENU {
+    let menu = CreatePopupMenu();
+    if !menu.is_null() && AppendMenuW(parent, MF_POPUP, menu as usize, wide(label).as_ptr()) == 0 {
+        DestroyMenu(menu);
+        return null_mut();
+    }
+    menu
+}
+unsafe fn menu_items(menu: HMENU, items: &[(usize, &str, bool)]) {
+    if menu.is_null() { return; }
+    for &(id, label, checked) in items {
+        AppendMenuW(menu, MF_STRING | if checked { MF_CHECKED } else { 0 }, id, wide(label).as_ptr());
+    }
+}
+unsafe fn gauge_items(menu: HMENU, choices: &[(String, String)]) {
+    if menu.is_null() {
+        return;
+    }
+    if choices.is_empty() {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, 99, wide("No gauge connected").as_ptr());
+    }
+    for (index, (port, serial)) in choices.iter().take(32).enumerate() {
+        menu_items(menu, &[(100 + index, &format!("{port} ({serial})"), false)]);
+    }
+}
+
+pub(crate) unsafe fn choose_gauge(tray: HWND, owner: HWND, anchor: HWND) {
+    let choices = Supervisor::devices().unwrap_or_default();
+    let menu = CreatePopupMenu();
+    if !menu.is_null() {
+        gauge_items(menu, &choices);
+        let selected = track_menu(menu, owner, anchor);
+        command(tray, owner, selected, &choices);
+    }
+}
+
+pub(crate) unsafe fn menu(tray: HWND, owner: HWND, anchor: HWND) {
     // Never retain a RefCell borrow across a modal Win32 call: its nested
     // message loop must keep servicing the supervisor's recovery timer.
-    let (connect, writeback, source) = with_supervisor(|s| (s.settings.connect, s.settings.writeback, s.settings.source));
+    let (connect, writeback, source, automatic) = with_supervisor(|s| (
+        s.settings.connect, s.settings.writeback, s.settings.source, s.settings.detect_simulator,
+    ));
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
     }
-    for (id, label, checked) in [
-        (1, "Status", false),
-        (2, "Connect automatically", connect),
-        (3, "Read-only (DCS always read-only)", source == Source::Dcs || !writeback),
-        (4, "Start with Windows", startup_enabled()),
-        (5, "Choose SimConnect runtime...", false),
-        (6, "Open diagnostics folder", false),
-        (7, "Export diagnostics...", false),
-        (8, "Aircraft profiles…", false),
-        (10, "Simulator: MSFS 2020", source == Source::Msfs2020),
-        (11, "Simulator: DCS World", source == Source::Dcs),
-        (12, "Set up DCS export... (close DCS first)", false),
-        (13, "DCS hardware setup instructions", false),
-    ] {
-        AppendMenuW(
-            menu,
-            MF_STRING | if checked { MF_CHECKED } else { 0 }
-                | if source == Source::Dcs && (id == 3 || id == 5) { MF_GRAYED } else { 0 },
-            id,
-            wide(label).as_ptr(),
-        );
+    if anchor.is_null() {
+        menu_items(menu, &[(1, "Open Round Instruments", false), (8, "Aircraft profiles…", false)]);
     }
+    menu_items(menu, &[(2, if connect { "Pause connection" } else { "Resume connection" }, false)]);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    let settings = submenu(menu, "Settings");
+    if !settings.is_null() {
+        let simulator = submenu(settings, "Simulator");
+        menu_items(simulator, &[
+            (14, "Automatic", automatic),
+            (10, "MSFS 2020", !automatic && source == Source::Msfs2020),
+            (11, "DCS World", !automatic && source == Source::Dcs),
+        ]);
+        menu_items(settings, &[
+            (12, "Set up DCS export…", false),
+            (3, "MSFS read-only", !writeback),
+            (4, "Start with Windows", startup_enabled()),
+            (5, "Choose SimConnect runtime…", false),
+        ]);
+    }
     let choices = Supervisor::devices().unwrap_or_default();
-    if choices.is_empty() {
-        AppendMenuW(
-            menu,
-            MF_STRING | MF_GRAYED,
-            99,
-            wide("No Waveshare UART device detected").as_ptr(),
-        );
+    if !settings.is_null() {
+        gauge_items(submenu(settings, "Gauge"), &choices);
     }
-    for (index, (port, serial)) in choices.iter().take(32).enumerate() {
-        AppendMenuW(
-            menu,
-            MF_STRING,
-            100 + index,
-            wide(&format!("Use {port} ({serial})")).as_ptr(),
-        );
-    }
+    menu_items(submenu(menu, "Diagnostics"), &[
+        (15, "Connection details…", false),
+        (6, "Open diagnostics folder", false),
+        (7, "Export diagnostics…", false),
+        (13, "DCS setup instructions", false),
+    ]);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     AppendMenuW(menu, MF_STRING, 9, wide("Exit").as_ptr());
+    let selected = track_menu(menu, owner, anchor);
+    command(tray, owner, selected, &choices);
+}
+
+unsafe fn track_menu(menu: HMENU, owner: HWND, anchor: HWND) -> u32 {
     let mut point: POINT = std::mem::zeroed();
-    GetCursorPos(&mut point);
-    SetForegroundWindow(hwnd);
+    let mut rect = RECT::default();
+    if !anchor.is_null() && GetWindowRect(anchor, &mut rect) != 0 {
+        point = POINT { x: rect.left, y: rect.bottom };
+    } else {
+        GetCursorPos(&mut point);
+    }
+    SetForegroundWindow(owner);
     let selected = TrackPopupMenu(
         menu,
         TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
         point.x,
         point.y,
         0,
-        hwnd,
+        owner,
         null(),
     );
     DestroyMenu(menu);
-    PostMessageW(hwnd, WM_NULL, 0, 0);
+    PostMessageW(owner, WM_NULL, 0, 0);
+    selected as u32
+}
+
+pub(crate) unsafe fn edit_profiles(tray: HWND, owner: HWND, selected: Option<String>) {
+    let (root, folders) = with_supervisor(|s| (s.root.join("profiles"), s.profile_scan_folders()));
+    if let Err(error) = crate::profile_window::open(root, tray, false, Some(folders), selected) {
+        message(owner, &error.to_string());
+    }
+}
+
+pub(crate) unsafe fn command(tray: HWND, hwnd: HWND, selected: u32, choices: &[(String, String)]) {
     let result: io::Result<()> = match selected {
-        1 => {
-            let status = with_supervisor(|s| s.status());
-            message(hwnd, &status);
-            Ok(())
-        }
+        1 | 8 => dashboard::show(tray, selected == 8),
         2 => with_supervisor(|s| {
             s.settings.connect = !s.settings.connect;
             s.restart();
             s.save()
         }),
         3 => with_supervisor(|s| {
-            if s.settings.source == Source::Dcs { return Ok(()); }
             s.settings.writeback = !s.settings.writeback;
             s.restart();
             s.save()
@@ -242,19 +286,18 @@ unsafe fn menu(hwnd: HWND) {
             }
             Err(e) => Err(e),
         },
-        8 => {
-            let (root, scan) = with_supervisor(|s| (s.root.join("profiles"), crate::aircraft_scan::Scan {
-                simulator: s.settings.source.simulator(),
-                dcs_saved_games: s.settings.dcs_saved_games.clone(),
-            }));
-            crate::profile_window::open(root, hwnd, false, Some(scan)).map(|_| ())
-        }
         9 => {
-            DestroyWindow(hwnd);
+            PostMessageW(tray, WM_CLOSE, 0, 0);
             Ok(())
         }
         10 => with_supervisor(|s| s.select_source(Source::Msfs2020)),
         11 => with_supervisor(|s| s.select_source(Source::Dcs)),
+        14 => with_supervisor(|s| s.detect_source()),
+        15 => {
+            let status = with_supervisor(|s| s.status());
+            message(hwnd, &status);
+            Ok(())
+        }
         12 => {
             match crate::profile_window::choose_folder(hwnd, "Select your DCS Saved Games folder (DCS or DCS.openbeta), not the game installation") {
                 Ok(Some(path)) => with_supervisor(|s| s.install_dcs_export(path)),
@@ -268,11 +311,10 @@ unsafe fn menu(hwnd: HWND) {
             Ok(())
         }
         n if (100..132).contains(&n) => {
-            if let Some((port, _)) = choices.get((n - 100) as usize) {
-                with_supervisor(|s| s.enroll(port))
-            } else {
-                Ok(())
+            if let Some((_, serial)) = choices.get((n - 100) as usize) {
+                with_supervisor(|s| s.select_device(serial));
             }
+            Ok(())
         }
         _ => Ok(()),
     };
@@ -289,7 +331,13 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         return 0;
     }
     if msg == WM_CLOSE {
-        DestroyWindow(hwnd);
+        let editor = crate::profile_window::active_window();
+        if !editor.is_null() {
+            SendMessageW(editor, WM_CLOSE, 0, 0);
+        }
+        if crate::profile_window::active_window().is_null() {
+            DestroyWindow(hwnd);
+        }
         return 0;
     }
     let taskbar = RegisterWindowMessageW(wide("TaskbarCreated").as_ptr());
@@ -298,35 +346,30 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         return 0;
     }
     if msg == SHOW_STATUS {
-        let status = with_supervisor(|s| s.status());
-        message(hwnd, &status);
+        command(hwnd, hwnd, 1, &[]);
         return 0;
     }
     if msg == CALLBACK {
         let event = (l as u32) & 0xffff;
-        if event == WM_CONTEXTMENU
-            || event == WM_LBUTTONUP
-            || event == WM_RBUTTONUP
-            || event == NIN_SELECT
-            || event == (NIN_SELECT | 1)
-        {
-            menu(hwnd);
+        if event == WM_CONTEXTMENU || event == WM_RBUTTONUP {
+            menu(hwnd, hwnd, null_mut());
+        } else if event == WM_LBUTTONUP || event == NIN_SELECT || event == (NIN_SELECT | 1) {
+            command(hwnd, hwnd, 1, &[]);
         }
         return 0;
     }
-    UI.with(|cell| {
-        let Ok(mut value) = cell.try_borrow_mut() else {
-            return DefWindowProcW(hwnd, msg, w, l);
-        };
-        let Some(s) = value.as_mut() else {
-            return DefWindowProcW(hwnd, msg, w, l);
-        };
-        if msg == WM_TIMER {
-            s.tick();
-            return 0;
-        }
-        DefWindowProcW(hwnd, msg, w, l)
-    })
+    if msg == WM_TIMER {
+        UI.with(|cell| {
+            if let Ok(mut value) = cell.try_borrow_mut() {
+                if let Some(s) = value.as_mut() {
+                    s.tick();
+                }
+            }
+        });
+        dashboard::refresh();
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, w, l)
 }
 pub fn run() {
     // All pointers passed into Win32 reference live local buffers or the static
@@ -364,7 +407,6 @@ pub fn run() {
                 return;
             }
         };
-        let first = !supervisor.root.join("settings.json").exists();
         if let Err(e) = supervisor.save() {
             message(null_mut(), &e.to_string());
             CloseHandle(mutex);
@@ -405,12 +447,12 @@ pub fn run() {
         ShowWindow(hwnd, SW_HIDE);
         notify(hwnd, NIM_ADD);
         SetTimer(hwnd, 1, 500, None);
-        if first {
-            message(hwnd, "Round Instruments is running near the clock (possibly under hidden icons).\r\n\r\nSelect your simulator from the tray menu. For DCS, close DCS and choose Set up DCS export, then follow DCS hardware setup instructions in the same menu.\r\n\r\nYour existing USB enrollment is retained. For a new board, turn Connect automatically off, wait for the connection to stop, choose Use COM..., then enable Connect automatically. Turn DEMO off on the board for live readings.");
+        if std::env::args_os().any(|arg| arg == "--show") {
+            PostMessageW(hwnd, SHOW_STATUS, 0, 0);
         }
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            if crate::profile_window::route(&msg) { continue; }
+            if dashboard::route(&msg) || crate::profile_window::route(&msg) { continue; }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

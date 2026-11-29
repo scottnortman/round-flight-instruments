@@ -1,18 +1,18 @@
 //! Local Win32 profile editor. No Supervisor, serial transport or simulator API is used.
-use crate::aircraft_scan::Scan;
+use crate::aircraft_scan::{start_catalog_scan, uuid};
 use aircraft_profiles::{
     preview::{self, Sample},
     store::{self, Store},
     AirspeedLimits, AirspeedScale, Profile, Simulator,
 };
-use instrument_core::{device::Uuid, Instrument};
+use instrument_core::Instrument;
 use std::{
     cell::{Cell, RefCell},
     io,
     mem::size_of,
     path::PathBuf,
     ptr::{null, null_mut},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::mpsc::{Receiver, TryRecvError},
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -117,28 +117,6 @@ fn default_root() -> io::Result<PathBuf> {
     .join("RoundFlightInstruments")
     .join("profiles"))
 }
-fn uuid() -> io::Result<Uuid> {
-    let mut id = windows_sys::core::GUID::default();
-    // SAFETY: live GUID output. CoCreateGuid does not need a COM apartment.
-    if unsafe { CoCreateGuid(&mut id) } < 0 {
-        return Err(io::Error::other("Could not generate a profile UUID."));
-    }
-    Uuid::parse(&format!(
-        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        id.data1,
-        id.data2,
-        id.data3,
-        id.data4[0],
-        id.data4[1],
-        id.data4[2],
-        id.data4[3],
-        id.data4[4],
-        id.data4[5],
-        id.data4[6],
-        id.data4[7]
-    ))
-    .ok_or_else(|| io::Error::other("Invalid generated profile UUID."))
-}
 struct Editor {
     hwnd: HWND,
     store: Store,
@@ -156,11 +134,12 @@ struct Editor {
     preview_ready: bool,
     preview_stale: bool,
     units: &'static str,
-    scan: Option<Scan>,
+    scan: Option<Vec<PathBuf>>,
     scan_result: Option<Receiver<io::Result<store::DiscoveryResult>>>,
+    initial_selection: Option<String>,
 }
 impl Editor {
-    fn new(root: PathBuf, standalone: bool, scan: Option<Scan>) -> io::Result<Self> {
+    fn new(root: PathBuf, standalone: bool, scan: Option<Vec<PathBuf>>) -> io::Result<Self> {
         Ok(Self {
             hwnd: null_mut(),
             store: Store::open(root)?,
@@ -180,6 +159,7 @@ impl Editor {
             units: "",
             scan,
             scan_result: None,
+            initial_selection: None,
         })
     }
     unsafe fn ctl(&self, id: u16) -> HWND {
@@ -285,13 +265,13 @@ impl Editor {
         );
         let title = self.control("STATIC", "Aircraft profiles", 0, 22, 18, 520, 36, 0);
         SendMessageW(title, WM_SETFONT, self.heading_font as usize, 1);
-        let intro = match self.scan.as_ref().map(|scan| scan.simulator) {
-            Some(Simulator::Dcs) => "Gauges follow your DCS aircraft automatically. Scan aircraft if you want to save or customize a profile.",
-            Some(Simulator::Msfs2020) => "Gauges follow your MSFS 2020 aircraft automatically. Scan aircraft if you want to save or customize a profile.",
-            _ => "Select a saved profile or import a profile to edit its gauge settings and preview.",
+        let intro = if self.scan.is_some() {
+            "Gauges follow the aircraft in flight. Open a profile here to customize its display settings."
+        } else {
+            "Select or import a profile to edit and preview its gauge settings."
         };
         self.control("STATIC",intro,0,22,61,1150,38,0);
-        self.label("Saved profiles", 22, 111, 225);
+        self.label("Aircraft", 22, 111, 225);
         self.control(
             "LISTBOX",
             "",
@@ -327,7 +307,7 @@ impl Editor {
         }
         if self.scan.is_some() {
             for (id, label, x, width) in [
-                (SCAN, "Scan aircraft", 22, 108),
+                (SCAN, "Refresh list", 22, 108),
                 (SCAN_FOLDER, "Scan folder...", 140, 107),
             ] {
                 self.control("BUTTON", label, id, x, 523, width, 34, WS_TABSTOP | BS_PUSHBUTTON as u32);
@@ -426,7 +406,10 @@ impl Editor {
         if let Err(e) = self.reload_catalog() {
             self.status(&e.to_string());
         }
-        if let Some(p) = self.catalog.first().cloned() {
+        let selected = self.initial_selection.take();
+        if let Some(p) = selected.as_deref().and_then(|id| self.catalog.iter().find(|p| p.profile_uuid == id))
+            .or_else(|| self.catalog.first()).cloned()
+        {
             self.load(p);
         } else {
             self.load_draft();
@@ -554,11 +537,21 @@ impl Editor {
         self.catalog = catalog.profiles;
         SendMessageW(self.ctl(LIST), LB_RESETCONTENT, 0, 0);
         for p in &self.catalog {
+            let label = if self.scan.is_some() {
+                let simulator = match p.aircraft.simulator {
+                    Simulator::Dcs => "DCS",
+                    Simulator::Msfs2020 => "MSFS 2020",
+                    Simulator::Msfs2024 => "MSFS 2024",
+                };
+                format!("{} ({simulator})", p.name)
+            } else {
+                p.name.clone()
+            };
             SendMessageW(
                 self.ctl(LIST),
                 LB_ADDSTRING,
                 0,
-                wide(&p.name).as_ptr() as isize,
+                wide(&label).as_ptr() as isize,
             );
         }
         if !catalog.issues.is_empty() {
@@ -646,34 +639,24 @@ impl Editor {
     }
     unsafe fn start_scan(&mut self, browse: bool) -> io::Result<()> {
         if self.scan_result.is_some() { return Ok(()); }
-        let Some(scan) = &self.scan else { return Ok(()); };
-        let folder = if browse {
-            let title = if scan.simulator == Simulator::Dcs {
-                "Select the DCS World game folder containing Mods"
-            } else {
-                "Select the MSFS 2020 Packages folder containing Official and Community"
-            };
+        let Some(saved_games) = &self.scan else { return Ok(()); };
+        let custom = if browse {
+            let title = "Choose the DCS installation or Saved Games folder, or the MSFS 2020 Packages folder";
             let Some(folder) = choose_folder(self.hwnd, title)? else { return Ok(()); };
             Some(folder)
         } else {
             None
         };
-        let root = self.store.root().to_owned();
-        let scan = Scan { simulator: scan.simulator, dcs_saved_games: scan.dcs_saved_games.clone() };
-        let (sender, receiver) = mpsc::channel();
         if SetTimer(self.hwnd, SCAN_TIMER, 100, None) == 0 {
             return Err(io::Error::last_os_error());
         }
-        let thread = std::thread::Builder::new().spawn(move || {
-            let result = scan.discover(folder, uuid).and_then(|profiles| {
-                Store::open(root)?.add_discovered(profiles)
-            });
-            let _ = sender.send(result);
-        });
-        if let Err(error) = thread {
-            KillTimer(self.hwnd, SCAN_TIMER);
-            return Err(error);
-        }
+        let receiver = match start_catalog_scan(self.store.root().to_owned(), saved_games.clone(), custom) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                KillTimer(self.hwnd, SCAN_TIMER);
+                return Err(error);
+            }
+        };
         self.scan_result = Some(receiver);
         EnableWindow(self.ctl(SCAN), 0);
         EnableWindow(self.ctl(SCAN_FOLDER), 0);
@@ -700,14 +683,12 @@ impl Editor {
             self.status(&format!("Added {} profiles. {} already covered. The catalog is full, so {} were skipped.", found.added, found.existing, found.skipped));
         } else {
             if self.revision.is_none() && !self.dirty {
-                if let Some(profile) = self.catalog.iter().find(|profile| {
-                    self.scan.as_ref().is_some_and(|scan| scan.simulator == profile.aircraft.simulator)
-                }).cloned() {
+                if let Some(profile) = self.catalog.first().cloned() {
                     self.load(profile);
                     self.render_preview()?;
                 }
             }
-            self.status(&format!("Added {} profiles. {} already covered. Select an aircraft to use its profile.", found.added, found.existing));
+            self.status(&format!("Added {} profiles. {} already available.", found.added, found.existing));
         }
         Ok(())
     }
@@ -1069,6 +1050,7 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
                     WM_CREATE => {
                         state.hwnd = hwnd;
                         state.setup();
+                        state.start_scan(false)?;
                     }
                     WM_COMMAND if !state.loading => {
                         return state.command((w & 0xffff) as u16, ((w >> 16) & 0xffff) as u16)
@@ -1105,10 +1087,17 @@ unsafe extern "system" fn procedure(hwnd: HWND, message: u32, w: WPARAM, l: LPAR
     DefWindowProcW(hwnd, message, w, l)
 }
 
-pub fn open(root: PathBuf, owner: HWND, standalone: bool, scan: Option<Scan>) -> io::Result<HWND> {
+pub fn open(
+    root: PathBuf,
+    owner: HWND,
+    standalone: bool,
+    scan: Option<Vec<PathBuf>>,
+    selected: Option<String>,
+) -> io::Result<HWND> {
     // SAFETY: window class/static callback and window-owned state outlive all calls.
     unsafe {
-        let editor = Editor::new(root, standalone, scan)?;
+        let mut editor = Editor::new(root, standalone, scan)?;
+        editor.initial_selection = selected;
         // Scope ownership by storage root so an isolated preview cannot reuse
         // a real profile window belonging to another data directory/process.
         let mut hash = 0xcbf29ce484222325u64;
@@ -1144,7 +1133,7 @@ pub fn open(root: PathBuf, owner: HWND, standalone: bool, scan: Option<Scan>) ->
             transferred: false,
         };
         let hwnd = CreateWindowExW(
-            WS_EX_CONTROLPARENT,
+            WS_EX_CONTROLPARENT | WS_EX_APPWINDOW,
             name.as_ptr(),
             wide("Aircraft profiles - Round Instruments").as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
@@ -1174,7 +1163,7 @@ pub fn open(root: PathBuf, owner: HWND, standalone: bool, scan: Option<Scan>) ->
     }
 }
 pub fn standalone(root: Option<PathBuf>) -> io::Result<()> {
-    let hwnd = open(root.map_or_else(default_root, Ok)?, null_mut(), true, None)?;
+    let hwnd = open(root.map_or_else(default_root, Ok)?, null_mut(), true, None, None)?;
     let mut pid = 0;
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
@@ -1194,12 +1183,15 @@ pub fn standalone(root: Option<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 pub fn route(message: &MSG) -> bool {
-    ACTIVE.with(|a| unsafe {
-        let hwnd = a.get();
+    unsafe {
+        let hwnd = active_window();
         !hwnd.is_null()
             && GetAncestor(message.hwnd, GA_ROOT) == hwnd
             && IsDialogMessageW(hwnd, message) != 0
-    })
+    }
+}
+pub(crate) fn active_window() -> HWND {
+    ACTIVE.with(Cell::get)
 }
 #[cfg(test)]
 mod tests {

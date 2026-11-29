@@ -1,4 +1,6 @@
 //! Windows presentation supervisor. The connector owns all simulator/USB work.
+use crate::{aircraft_scan, discovery};
+use aircraft_profiles::store::DiscoveryResult;
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -6,7 +8,7 @@ use std::{
     os::windows::{fs::MetadataExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex},
+    sync::{mpsc::{Receiver, TryRecvError}, Arc, Mutex},
     time::{Duration, Instant},
 };
 
@@ -37,6 +39,8 @@ pub struct Settings {
     pub connect: bool,
     #[serde(default)]
     pub source: Source,
+    #[serde(default = "bundled_default")]
+    pub detect_simulator: bool,
     #[serde(default)]
     pub dcs_saved_games: Option<PathBuf>,
 }
@@ -50,6 +54,7 @@ impl Default for Settings {
             writeback: true,
             connect: true,
             source: Source::default(),
+            detect_simulator: true,
             dcs_saved_games: None,
         }
     }
@@ -59,7 +64,54 @@ struct Message {
     text: String,
     profile: Option<String>,
     simulator: Option<String>,
-    at: Option<Instant>,
+    telemetry: Option<TelemetryStatus>,
+    confirmed_profile: Option<(String, Option<String>)>,
+}
+
+struct TelemetryStatus {
+    state: FlightState,
+    aircraft: Option<String>,
+    at: Instant,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FlightState {
+    Waiting,
+    Live,
+    Paused,
+}
+
+impl TelemetryStatus {
+    fn from_json(value: &serde_json::Value) -> Self {
+        let state = match value["state"].as_str() {
+            Some("running") => FlightState::Live,
+            Some("paused") => FlightState::Paused,
+            _ => FlightState::Waiting,
+        };
+        let aircraft = value["aircraft"].as_str()
+            .filter(|id| !id.trim().is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control))
+            .map(str::to_owned);
+        Self { state, aircraft, at: Instant::now() }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SetupAction {
+    Resume,
+    ChooseGauge,
+    SetUpDcs,
+    ChooseRuntime,
+}
+
+#[derive(PartialEq, Eq)]
+pub(crate) struct Overview {
+    pub heading: &'static str,
+    pub hint: &'static str,
+    pub simulator: &'static str,
+    pub aircraft: Option<String>,
+    pub gauge: &'static str,
+    pub profile: String,
+    pub action: Option<SetupAction>,
 }
 /// Retain the seven latest completed process sessions before starting an eighth.
 /// Only direct, numeric session folders under our canonical app log root qualify.
@@ -120,7 +172,7 @@ fn connector_status(v: &serde_json::Value, source: Source) -> String {
         _ => "Not reported",
     };
     let state = match v["state"].as_str().unwrap_or("unknown") {
-        "waiting_for_export" if source == Source::Dcs => "Waiting for DCS export. Set up the export from the tray, then enter a powered cockpit with the simulation running.",
+        "waiting_for_export" if source == Source::Dcs => "Waiting for DCS export or a running cockpit",
         "running" => "Receiving live simulator data",
         "paused" => "Simulator paused; live readings unavailable",
         other => other,
@@ -147,6 +199,52 @@ pub struct Supervisor {
     profile_blocked: bool,
     dcs_install: Option<Child>,
     dcs_install_directory: Option<PathBuf>,
+    discovery: SetupDiscovery,
+}
+
+struct SetupDiscovery {
+    scan_at: Instant,
+    scan: Option<Receiver<io::Result<DiscoveryResult>>>,
+    catalog_status: String,
+    setup_at: Instant,
+    simulator_running: Option<bool>,
+    saved_games: Vec<PathBuf>,
+    dcs_attempted: Option<PathBuf>,
+    dcs_status: String,
+    dcs_needs_folder: bool,
+    dcs_needs_restart: bool,
+    multiple_gauges: bool,
+    catalog_revision: u64,
+    pending_device: Option<String>,
+    device_probe: Option<DeviceProbe>,
+}
+
+struct DeviceProbe {
+    child: Child,
+    port: String,
+    serial: String,
+    deadline: Instant,
+}
+
+impl Default for SetupDiscovery {
+    fn default() -> Self {
+        Self {
+            scan_at: Instant::now(),
+            scan: None,
+            catalog_status: "Scanning installed aircraft".into(),
+            setup_at: Instant::now(),
+            simulator_running: None,
+            saved_games: Vec::new(),
+            dcs_attempted: None,
+            dcs_status: "Finding DCS Saved Games".into(),
+            dcs_needs_folder: false,
+            dcs_needs_restart: false,
+            multiple_gauges: false,
+            catalog_revision: 0,
+            pending_device: None,
+            device_probe: None,
+        }
+    }
 }
 impl Supervisor {
     pub fn open() -> io::Result<Self> {
@@ -186,7 +284,10 @@ impl Supervisor {
             .into_iter()
             .find(|p| p.is_file());
         }
-        let mut supervisor = Self {
+        Ok(Self::new(root, bin, settings))
+    }
+    fn new(root: PathBuf, bin: PathBuf, settings: Settings) -> Self {
+        Self {
             root,
             bin,
             settings,
@@ -201,9 +302,8 @@ impl Supervisor {
             profile_blocked: false,
             dcs_install: None,
             dcs_install_directory: None,
-        };
-        supervisor.refresh_dcs_export();
-        Ok(supervisor)
+            discovery: SetupDiscovery::default(),
+        }
     }
     pub fn save(&self) -> io::Result<()> {
         let temp = self.root.join("settings.tmp");
@@ -213,33 +313,176 @@ impl Supervisor {
     fn note(&self, text: impl Into<String>) {
         if let Ok(mut m) = self.message.lock() {
             m.text = text.into();
-            m.at = Some(Instant::now());
         }
     }
     pub fn status(&self) -> String {
         let m = self.message.lock().unwrap();
         let dcs = self.settings.source == Source::Dcs;
-        let source_details = if dcs {
-            format!("DCS export folder: {}\r\nDCS setup: {}",self.settings.dcs_saved_games.as_ref().map(|p|p.display().to_string()).unwrap_or_else(||"Not selected in this app".into()),fs::read_to_string(self.root.join("dcs-setup.txt")).unwrap_or_else(|_|"Use Set up DCS export... with DCS closed. An earlier manual export also works.".into()))
-        } else { format!("Last connected simulator: {}",m.simulator.as_deref().unwrap_or("Not reported yet; start MSFS and connect")) };
-        format!("Round Instruments {}\r\nSelected simulator: {}\r\nConnection: {}\r\n\r\n{}\r\nUpdated {} seconds ago\r\n\r\n{}\r\n\r\nGauge profile: {}\r\nControls: {}\r\nDevice: {}\r\n\r\nHold the device center for 1 second to select any of eight screens.\r\nTurn DEMO off for live simulator readings.\r\n{}\r\n\r\nLogs: {}",env!("CARGO_PKG_VERSION"),self.settings.source.name(),if self.settings.connect {"Automatic"}else{"Paused in tray"},m.text,m.at.map_or(0,|at|at.elapsed().as_secs()),source_details,m.profile.as_deref().unwrap_or("Default gauges; no aircraft limits"),if dcs {"Read-only (DCS controls are not enabled)"}else if self.settings.writeback {"Active gauge actions permitted"}else{"Read-only"},if self.root.join("device.json").is_file(){"Enrolled by USB identity"}else{"Select a device from the tray menu"},if dcs {"F-15C: estimated pressure altitude and reference pressure with updated DCS export and A1 firmware. Hornet: standby altitude/QNH."}else{"Only explicit Altimeter actions can change MSFS; DEMO blocks these controls."},self.root.join("logs").display())
+        let mut source_details = String::new();
+        if let Some(simulator) = &m.simulator {
+            source_details.push_str(&format!("Connected simulator: {simulator}\r\n"));
+        }
+        if dcs || self.settings.dcs_saved_games.is_some() || !self.discovery.saved_games.is_empty() {
+            source_details.push_str(&format!("DCS setup: {}\r\n", self.discovery.dcs_status));
+            if let Some(folder) = &self.settings.dcs_saved_games {
+                source_details.push_str(&format!("DCS export folder: {}\r\n", folder.display()));
+            }
+        }
+        let simulator = if self.settings.detect_simulator {
+            if self.discovery.simulator_running == Some(false) {
+                "Automatic, waiting for simulator".into()
+            } else {
+                format!("{} (automatic)", self.settings.source.name())
+            }
+        } else {
+            format!("{} (manual)", self.settings.source.name())
+        };
+        let connection = if self.settings.connect { "Enabled" } else { "Paused" };
+        let profile = m.profile.as_deref().unwrap_or("Waiting for aircraft");
+        let controls = if dcs { "Read-only (DCS controls are not enabled)" }
+            else if self.settings.writeback { "Active gauge actions permitted" } else { "Read-only" };
+        let device = if self.root.join("device.json").is_file() { "Enrolled by USB identity" }
+            else { "Waiting for a gauge" };
+        format!(
+            "Round Instruments {}\r\nSimulator: {simulator}\r\nConnection: {connection}\r\nDevice: {device}\r\n\r\n{}\r\n\r\nGauge profile: {profile}\r\nAircraft list: {}\r\nControls: {controls}\r\n{source_details}\r\nTurn DEMO off for live readings.",
+            env!("CARGO_PKG_VERSION"), m.text, self.discovery.catalog_status,
+        )
+    }
+    pub(crate) fn overview(&self) -> Overview {
+        let message = self.message.lock().unwrap();
+        let telemetry = message.telemetry.as_ref().filter(|status| {
+            self.settings.connect && self.child.is_some() && self.stop_at.is_none()
+                && status.at.elapsed() < Duration::from_secs(4)
+        });
+        let simulator_idle = self.settings.detect_simulator && self.discovery.simulator_running != Some(true);
+        let dcs = self.settings.source == Source::Dcs;
+        let enrolled = self.root.join("device.json").is_file();
+        let state = telemetry.map(|status| status.state);
+        let aircraft = telemetry.and_then(|status| status.aircraft.clone());
+        let confirmed = message.confirmed_profile.as_ref().filter(|(_, identity)| {
+            telemetry.is_some() && identity.as_ref().is_none_or(|id| aircraft.as_ref() == Some(id))
+        });
+        let (heading, hint, action) = if !self.settings.connect {
+            ("Connection paused", "Resume when you’re ready to fly.", Some(SetupAction::Resume))
+        } else if state == Some(FlightState::Live) {
+            ("Gauges live", "", None)
+        } else if state == Some(FlightState::Paused) {
+            ("Simulator paused", "Resume the flight to get live readings.", None)
+        } else if !enrolled && self.discovery.multiple_gauges {
+            ("Choose a gauge", "More than one compatible USB port is available.", Some(SetupAction::ChooseGauge))
+        } else if self.discovery.device_probe.is_some() || self.discovery.pending_device.is_some() {
+            ("Checking the gauge", "", None)
+        } else if !enrolled {
+            ("Connect your gauge", "Plug in the gauge’s UART USB cable.", None)
+        } else if self.dcs_install.is_some() && (dcs || simulator_idle) {
+            ("Setting up DCS", "Open DCS once export setup is ready.", None)
+        } else if (dcs || simulator_idle) && self.discovery.dcs_needs_folder {
+            ("DCS setup needs a folder", "Close DCS and choose its Saved Games folder.", Some(SetupAction::SetUpDcs))
+        } else if (dcs || simulator_idle) && self.discovery.dcs_needs_restart {
+            ("Close DCS to finish setup", "The tray will prepare the exporter after DCS closes.", None)
+        } else if simulator_idle {
+            ("Ready for a simulator", "Start DCS World or MSFS 2020 and enter a cockpit.", None)
+        } else if !dcs && self.settings.dll.as_ref().is_none_or(|path| !path.is_file()) {
+            ("MSFS setup needs SimConnect", "Choose SimConnect.dll from your MSFS installation or SDK.", Some(SetupAction::ChooseRuntime))
+        } else if telemetry.is_some() {
+            ("Waiting for a flight", "Enter a cockpit with the simulation running.", None)
+        } else {
+            ("Waiting for a connection", "Check that the simulator and gauge are ready.", None)
+        };
+        let profile = if let Some((name, _)) = confirmed {
+            format!("{name} · Confirmed")
+        } else if telemetry.is_some() && (message.profile.as_deref().is_some_and(|profile| profile.starts_with("Default gauges"))
+            || (!self.automatic_profiles && self.active_profile.is_none()))
+        {
+            "Standard gauges".into()
+        } else if aircraft.is_some() {
+            "Waiting for confirmation".into()
+        } else {
+            "Waiting for aircraft".into()
+        };
+        Overview {
+            heading,
+            hint,
+            simulator: if simulator_idle { "Automatic" } else { self.settings.source.name() },
+            aircraft,
+            gauge: if telemetry.is_some() { "Connected" } else if enrolled { "Remembered" } else { "Waiting for USB" },
+            profile,
+            action,
+        }
+    }
+    pub(crate) fn catalog_revision(&self) -> u64 {
+        self.discovery.catalog_revision
     }
     pub fn select_source(&mut self, source: Source) -> io::Result<()> {
-        let previous = self.settings.source;
+        let previous = self.settings.clone();
         self.settings.source = source;
-        if let Err(e) = self.save() { self.settings.source = previous; return Err(e); }
-        self.restart();
-        if let Ok(mut m) = self.message.lock() { m.simulator = None; m.profile = None; }
-        self.note(format!("{} selected. Waiting for the previous connection to close.",source.name()));
-        self.refresh_dcs_export();
+        self.settings.detect_simulator = false;
+        if let Err(error) = self.save() {
+            self.settings = previous;
+            return Err(error);
+        }
+        if previous.source != source {
+            self.source_changed();
+        }
+        self.discovery.setup_at = Instant::now();
         Ok(())
+    }
+    pub fn detect_source(&mut self) -> io::Result<()> {
+        let previous = self.settings.detect_simulator;
+        self.settings.detect_simulator = true;
+        if let Err(error) = self.save() {
+            self.settings.detect_simulator = previous;
+            return Err(error);
+        }
+        self.discovery.simulator_running = None;
+        self.discovery.setup_at = Instant::now();
+        Ok(())
+    }
+    fn source_changed(&mut self) {
+        self.restart();
+        if let Ok(mut message) = self.message.lock() {
+            *message = Message::default();
+        }
+        self.note(format!("Connecting to {}", self.settings.source.name()));
+    }
+    pub fn profile_scan_folders(&self) -> Vec<PathBuf> {
+        let mut folders = self.discovery.saved_games.clone();
+        if let Some(folder) = &self.settings.dcs_saved_games {
+            if !folders.contains(folder) {
+                folders.push(folder.clone());
+            }
+        }
+        folders
+    }
+    fn dcs_folder(&self) -> Result<Option<&PathBuf>, ()> {
+        if let Some(folder) = &self.settings.dcs_saved_games {
+            return Ok(Some(folder));
+        }
+        match self.discovery.saved_games.as_slice() {
+            [] => Ok(None),
+            [folder] => Ok(Some(folder)),
+            _ => Err(()),
+        }
     }
     pub fn install_dcs_export(&mut self, directory: PathBuf) -> io::Result<()> {
         self.start_dcs_setup(directory, false)
     }
-    fn refresh_dcs_export(&mut self) {
-        if self.settings.source != Source::Dcs || self.dcs_install.is_some() { return; }
-        let Some(directory) = self.settings.dcs_saved_games.clone() else { return; };
+    fn prepare_dcs_export(&mut self, running: bool) {
+        if self.dcs_install.is_some() { return; }
+        self.discovery.dcs_needs_restart = false;
+        let directory = match self.dcs_folder() {
+            Ok(Some(directory)) => directory.clone(),
+            Ok(None) => {
+                self.discovery.dcs_status = "Open and close DCS once to create its Saved Games folder.".into();
+                self.discovery.dcs_needs_folder = false;
+                return;
+            }
+            Err(()) => {
+                self.discovery.dcs_status = "Multiple Saved Games folders. Choose one under Settings → Set up DCS export.".into();
+                self.discovery.dcs_needs_folder = true;
+                return;
+            }
+        };
         let read_adapter = |path: &Path| {
             let file = fs::File::open(path).ok()?;
             let mut text = Vec::new();
@@ -248,10 +491,32 @@ impl Supervisor {
         };
         let old = read_adapter(&directory.join("Scripts/RoundInstrumentsExport.lua"));
         let new = read_adapter(&self.bin.join("dcs/RoundInstrumentsExport.lua"));
-        if old.zip(new).is_some_and(|(old, new)| old != new) {
-            if let Err(e) = self.start_dcs_setup(directory, true) {
-                self.note(format!("Could not refresh the installed DCS export: {e}"));
+        let refresh = old.is_some();
+        if self.settings.dcs_saved_games.is_some() {
+            if old.is_none() {
+                self.discovery.dcs_status = "Export files missing. Use Settings → Set up DCS export.".into();
+                self.discovery.dcs_needs_folder = true;
+                return;
             }
+            if old == new {
+                self.discovery.dcs_status = "Export ready".into();
+                self.discovery.dcs_needs_folder = false;
+                return;
+            }
+        }
+        if self.discovery.dcs_attempted.as_ref() == Some(&directory) {
+            return;
+        }
+        if running {
+            self.discovery.dcs_status = "Close DCS once to set up or update its export.".into();
+            self.discovery.dcs_needs_restart = true;
+            self.discovery.dcs_needs_folder = false;
+            return;
+        }
+        if let Err(error) = self.start_dcs_setup(directory.clone(), refresh) {
+            self.discovery.dcs_attempted = Some(directory);
+            self.discovery.dcs_status = format!("Could not start export setup: {error}");
+            self.discovery.dcs_needs_folder = true;
         }
     }
     fn start_dcs_setup(&mut self, directory: PathBuf, refresh: bool) -> io::Result<()> {
@@ -269,8 +534,11 @@ impl Supervisor {
         let child = command
             .stdin(Stdio::null()).stdout(Stdio::from(report.try_clone()?)).stderr(Stdio::from(report)).spawn()?;
         self.dcs_install = Some(child);
+        self.discovery.dcs_attempted = Some(directory.clone());
         self.dcs_install_directory = Some(directory);
-        self.note("Installing DCS export. Open Status for the result.");
+        self.discovery.dcs_status = "Setting up DCS export".into();
+        self.discovery.dcs_needs_folder = false;
+        self.discovery.dcs_needs_restart = false;
         Ok(())
     }
     pub fn devices() -> io::Result<Vec<(String, String)>> {
@@ -279,32 +547,75 @@ impl Supervisor {
             .into_iter()
             .filter_map(|p| match p.port_type {
                 serialport::SerialPortType::UsbPort(u) if u.vid == 0x1a86 && u.pid == 0x55d3 => {
-                    u.serial_number.map(|id| (p.port_name, id))
+                    u.serial_number.filter(|id| !id.is_empty() && id.len() <= 128
+                        && id.bytes().all(|byte| byte.is_ascii_graphic())).map(|id| (p.port_name, id))
                 }
                 _ => None,
             })
             .collect())
     }
-    pub fn enroll(&mut self, port: &str) -> io::Result<()> {
-        if self.child.is_some() {
-            return Err(io::Error::other(
-                "Pause connection first, then choose the device.",
-            ));
-        }
-        let matches: Vec<_> = Self::devices()?
-            .into_iter()
-            .filter(|(p, _)| p == port)
-            .collect();
-        if matches.len() != 1 {
+    pub fn select_device(&mut self, serial: &str) {
+        self.discovery.pending_device = Some(serial.to_owned());
+        self.discovery.multiple_gauges = false;
+        self.restart();
+    }
+    fn enroll(&mut self, serial: &str) -> io::Result<()> {
+        if Self::devices()?.iter().filter(|(_, id)| id == serial).count() != 1 {
             return Err(io::Error::other("Device unavailable or ambiguous"));
         }
-        let config = serde_json::json!({"version":1,"profile":"altimeter-v1","usb_vid":0x1a86,"usb_pid":0x55d3,"usb_serial":matches[0].1});
+        let config = serde_json::json!({"version":1,"profile":"altimeter-v1","usb_vid":0x1a86,"usb_pid":0x55d3,"usb_serial":serial});
         let temp = self.root.join("device.tmp");
         fs::write(&temp, serde_json::to_vec_pretty(&config)?)?;
         fs::rename(temp, self.root.join("device.json"))?;
         self.retry = Instant::now();
         self.note("Device selected. Waiting for simulator.");
         Ok(())
+    }
+    fn probe_device(&mut self, port: &str, serial: &str) -> io::Result<()> {
+        let child = Command::new(self.bin.join("instrument-connector.exe"))
+            .args(["probe", "--port", port, "--usb-serial", serial])
+            .creation_flags(0x08000000)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        self.discovery.device_probe = Some(DeviceProbe {
+            child,
+            port: port.to_owned(),
+            serial: serial.to_owned(),
+            deadline: Instant::now() + Duration::from_secs(5),
+        });
+        self.note("Checking the connected gauge");
+        Ok(())
+    }
+    fn finish_device_probe(&mut self) -> bool {
+        let Some(probe) = &mut self.discovery.device_probe else { return true; };
+        let result = match probe.child.try_wait() {
+            Ok(None) if Instant::now() < probe.deadline => return false,
+            Ok(Some(exit)) => exit.success(),
+            _ => {
+                let _ = probe.child.kill();
+                let _ = probe.child.wait();
+                false
+            }
+        };
+        let DeviceProbe { port, serial, .. } = self.discovery.device_probe.take().unwrap();
+        if self.discovery.pending_device.is_some() || !self.settings.connect
+            || self.root.join("device.json").exists()
+        {
+            return true;
+        }
+        let still_unique = Self::devices().is_ok_and(|devices| devices.as_slice() == [(port, serial.clone())]);
+        if result && still_unique {
+            if let Err(error) = self.enroll(&serial) {
+                self.note(format!("Could not save the detected gauge: {error}"));
+                self.retry = Instant::now() + Duration::from_secs(5);
+            }
+        } else {
+            self.note("No compatible gauge confirmed. Check the UART cable or choose Settings → Gauge.");
+            self.retry = Instant::now() + Duration::from_secs(5);
+        }
+        true
     }
     pub fn restart(&mut self) {
         self.stop();
@@ -322,6 +633,66 @@ impl Supervisor {
             }
         }
     }
+    fn discover_setup(&mut self) {
+        if Instant::now() < self.discovery.setup_at {
+            return;
+        }
+        self.discovery.setup_at = Instant::now() + Duration::from_secs(3);
+        let Ok(running) = discovery::running_simulators() else { return; };
+        let simulator_running = running.any_running();
+        if self.settings.detect_simulator {
+            let source = running.preferred(self.settings.source);
+            if source != self.settings.source {
+                self.settings.source = source;
+                self.source_changed();
+            }
+            if self.discovery.simulator_running != Some(simulator_running) {
+                if simulator_running {
+                    self.retry = Instant::now();
+                } else {
+                    self.stop();
+                }
+            }
+        }
+        self.discovery.simulator_running = Some(simulator_running);
+        let folders = discovery::saved_games_folders();
+        if self.discovery.saved_games != folders {
+            self.discovery.saved_games = folders;
+            self.discovery.scan_at = Instant::now();
+        }
+        if self.settings.detect_simulator || self.settings.source == Source::Dcs {
+            self.prepare_dcs_export(running.dcs_open);
+        }
+    }
+    fn scan_aircraft(&mut self) {
+        if let Some(scan) = &self.discovery.scan {
+            let result = match scan.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err(io::Error::other("Aircraft scan stopped")),
+            };
+            self.discovery.scan = None;
+            if result.as_ref().is_ok_and(|found| found.added > 0) {
+                self.discovery.catalog_revision += 1;
+            }
+            self.discovery.catalog_status = match result {
+                Ok(found) if found.skipped > 0 => format!(
+                    "{} discovered profiles available. Catalog full; {} skipped.",
+                    found.added + found.existing, found.skipped
+                ),
+                Ok(found) => format!("{} installed aircraft profiles found", found.added + found.existing),
+                Err(error) => format!("Aircraft scan: {error}"),
+            };
+        }
+        if Instant::now() >= self.discovery.scan_at {
+            self.discovery.scan_at = Instant::now() + Duration::from_secs(120);
+            let saved_games = self.profile_scan_folders();
+            match aircraft_scan::start_catalog_scan(self.root.join("profiles"), saved_games, None) {
+                Ok(scan) => self.discovery.scan = Some(scan),
+                Err(error) => self.discovery.catalog_status = format!("Aircraft scan: {error}"),
+            }
+        }
+    }
     pub fn tick(&mut self) {
         if let Some(install) = self.dcs_install.as_mut() {
             match install.try_wait() {
@@ -329,15 +700,33 @@ impl Supervisor {
                     self.dcs_install = None;
                     let directory = self.dcs_install_directory.take();
                     if code.success() {
-                        self.settings.dcs_saved_games = directory;
-                        if let Err(e) = self.save() { self.note(format!("DCS export installed, but folder setting could not be saved: {e}")); }
-                        else { self.note("DCS export ready. Enter a cockpit to load its gauges automatically."); }
+                        if self.settings.dcs_saved_games != directory {
+                            self.settings.dcs_saved_games = directory;
+                            self.discovery.scan_at = Instant::now();
+                        }
+                        self.discovery.dcs_status = match self.save() {
+                            Ok(()) => "Export ready. Start DCS to load its gauges.".into(),
+                            Err(error) => format!("Export installed. Could not save its folder: {error}"),
+                        };
                         if self.settings.source == Source::Dcs { self.restart(); }
-                    } else { self.note("DCS export setup failed. Open Status for the setup report, correct the folder or close DCS, then try again."); }
+                    } else if fs::read(self.root.join("dcs-setup.txt")).is_ok_and(|report|
+                        String::from_utf8_lossy(&report).contains("Close DCS completely before setting up its export")
+                    ) {
+                        self.discovery.dcs_attempted = None;
+                        self.discovery.dcs_status = "Close DCS once to set up or update its export.".into();
+                        self.discovery.dcs_needs_restart = true;
+                    } else {
+                        self.discovery.dcs_status = "Export setup needs attention. See Diagnostics → Open diagnostics folder for dcs-setup.txt.".into();
+                        self.discovery.dcs_needs_folder = true;
+                    }
                 }
                 Err(e) => self.note(format!("Cannot check DCS export setup: {e}")),
                 Ok(None) => (),
             }
+        }
+        if self.settings.connect {
+            self.discover_setup();
+            self.scan_aircraft();
         }
         if Instant::now() >= self.profile_check {
             self.profile_check=Instant::now()+Duration::from_secs(1);
@@ -360,6 +749,9 @@ impl Supervisor {
                 Ok((profile,automatic,stamp)) => {
                     self.profile_blocked=false;
                     if self.active_profile!=profile || self.automatic_profiles!=automatic || self.catalog_stamp!=stamp {
+                        if self.catalog_stamp != stamp {
+                            self.discovery.catalog_revision += 1;
+                        }
                         self.active_profile=profile;
                         self.automatic_profiles=automatic;self.catalog_stamp=stamp;
                         if let Ok(mut m)=self.message.lock(){m.profile=Some("Selection changed; waiting for board confirmation".into());}
@@ -407,14 +799,44 @@ impl Supervisor {
                 }
             }
         }
+        if !self.finish_device_probe() {
+            return;
+        }
+        if let Some(serial) = self.discovery.pending_device.take() {
+            if let Err(error) = self.enroll(&serial) {
+                self.note(format!("Could not select the gauge: {error}"));
+                self.retry = Instant::now() + Duration::from_secs(5);
+            }
+        }
         if self.profile_blocked || !self.settings.connect || Instant::now() < self.retry
             || (self.settings.source == Source::Dcs && self.dcs_install.is_some())
         {
             return;
         }
         if !self.root.join("device.json").is_file() {
-            self.note("Select your Waveshare UART device from the tray menu.");
-            self.retry = Instant::now() + Duration::from_secs(5);
+            self.discovery.multiple_gauges = false;
+            let waiting = match Self::devices() {
+                Ok(devices) => match devices.as_slice() {
+                    [(port, serial)] => match self.probe_device(port, serial) {
+                        Ok(()) => return,
+                        Err(error) => Some(format!("Gauge setup: {error}")),
+                    },
+                    [] => Some("Connect the gauge's UART USB cable.".into()),
+                    _ => {
+                        self.discovery.multiple_gauges = true;
+                        Some("Multiple gauges found. Choose one under Settings → Gauge.".into())
+                    },
+                },
+                Err(error) => Some(format!("Could not find the gauge: {error}")),
+            };
+            if let Some(message) = waiting {
+                self.note(message);
+                self.retry = Instant::now() + Duration::from_secs(5);
+                return;
+            }
+        }
+        if self.settings.detect_simulator && self.discovery.simulator_running == Some(false) {
+            self.note("Start DCS World or MSFS 2020. The gauges will follow the aircraft in flight.");
             return;
         }
         if self.settings.source == Source::Msfs2020 && self.settings.dll.as_ref().is_none_or(|p| !p.is_file()) {
@@ -460,6 +882,7 @@ impl Supervisor {
         }
         match cmd.spawn() {
             Ok(mut child) => {
+                self.message = Arc::default();
                 if self.automatic_profiles || preferred.is_some() {
                     if let Ok(mut m) = self.message.lock() {
                         m.profile = Some("Waiting for board profile confirmation".into());
@@ -502,7 +925,10 @@ impl Supervisor {
                 if let Some(json)=line.strip_prefix("PROFILE ") {
                     if let Ok(v)=serde_json::from_str::<serde_json::Value>(json) {
                         if v["applied"]==false {
-                            if let Ok(mut m)=message.lock(){m.profile=Some(v["name"].as_str().unwrap_or("Default gauges; no matching aircraft profile").into());}
+                            if let Ok(mut m)=message.lock(){
+                                m.confirmed_profile = None;
+                                m.profile=Some(v["name"].as_str().unwrap_or("Default gauges; no matching aircraft profile").into());
+                            }
                         }else if v["applied"]==true {
                             if let (Some(name),Some(revision))=(v["name"].as_str(),v["revision"].as_u64()) {
                                 if name.len()<=400 && !name.chars().any(char::is_control) {
@@ -510,7 +936,10 @@ impl Supervisor {
                                         (Some(airspeed),Some(vsi))=>format!(" — {airspeed} KIAS, VSI ±{vsi} ft/min"),
                                         _=>String::new(),
                                     };
-                                    if let Ok(mut m)=message.lock(){m.profile=Some(format!("{name} (revision {revision}) confirmed by board{scales}"));}
+                                    if let Ok(mut m)=message.lock(){
+                                        m.confirmed_profile = Some((name.into(), v["aircraft"].as_str().map(str::to_owned)));
+                                        m.profile=Some(format!("{name} (revision {revision}) confirmed by board{scales}"));
+                                    }
                                 }
                             }
                         }
@@ -523,7 +952,12 @@ impl Supervisor {
                 }
                 let text = if let Some(json) = line.strip_prefix("STATUS ") {
                     match serde_json::from_str::<serde_json::Value>(json) {
-                        Ok(v) => connector_status(&v, source),
+                        Ok(v) => {
+                            if let Ok(mut m) = message.lock() {
+                                m.telemetry = Some(TelemetryStatus::from_json(&v));
+                            }
+                            connector_status(&v, source)
+                        }
                         Err(_) => "Malformed connector status".into(),
                     }
                 } else if line.trim().is_empty() || line.trim_start().starts_with(['{', '}', '"']) {
@@ -534,7 +968,6 @@ impl Supervisor {
                 let mut latest = text.clone();
                 if let Ok(mut m) = message.lock() {
                     m.text = text.clone();
-                    m.at = Some(Instant::now());
                     if let Some(profile) = &m.profile {
                         latest.push_str("\r\nGauge profile: ");
                         latest.push_str(profile);
@@ -590,6 +1023,10 @@ impl Supervisor {
     }
     pub fn wait_stopped(&mut self) {
         self.settings.connect = false;
+        if let Some(mut probe) = self.discovery.device_probe.take() {
+            let _ = probe.child.kill();
+            let _ = probe.child.wait();
+        }
         self.stop();
         while self.running() {
             self.tick();
@@ -608,7 +1045,7 @@ mod tests {
     fn isolated(label: &str) -> Supervisor {
         let root=std::env::temp_dir().join(format!("rfi-tray-{label}-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
         fs::create_dir(&root).unwrap();
-        Supervisor {root:root.clone(),bin:root,settings:Settings {connect:false,..Settings::default()},child:None,stop_at:None,retry:Instant::now(),failures:0,message:Arc::default(),active_profile:None,automatic_profiles:false,catalog_stamp:Vec::new(),profile_check:Instant::now(),profile_blocked:false,dcs_install:None,dcs_install_directory:None}
+        Supervisor::new(root.clone(), root, Settings { connect: false, ..Settings::default() })
     }
     fn clean(s: Supervisor) {
         let root=s.root.clone();drop(s);
@@ -625,6 +1062,7 @@ mod tests {
         s.select_source(Source::Dcs).unwrap();
         let saved:Settings=serde_json::from_slice(&fs::read(s.root.join("settings.json")).unwrap()).unwrap();
         assert_eq!(saved.source,Source::Dcs);assert!(saved.writeback);
+        assert!(!saved.detect_simulator);
         let mut command=Command::new("connector");s.source_arguments(&mut command);
         let args:Vec<_>=command.get_args().map(|a|a.to_string_lossy().into_owned()).collect();
         assert_eq!(args,["--dcs","127.0.0.1:7790"]);
@@ -640,11 +1078,48 @@ mod tests {
         let mut s=isolated("switch");
         fs::copy(std::env::current_exe().unwrap(),s.bin.join("instrument-connector.exe")).unwrap();
         fs::write(s.root.join("device.json"),b"{}").unwrap();
-        s.settings.source=Source::Dcs;s.settings.connect=true;
+        s.select_source(Source::Dcs).unwrap();
+        s.settings.connect=true;
+        s.discovery.setup_at = Instant::now() + Duration::from_secs(60);
+        s.discovery.scan_at = Instant::now() + Duration::from_secs(60);
         s.tick();assert!(s.running());
         s.select_source(Source::Msfs2020).unwrap();
         assert!(s.stop_at.is_some());assert!(s.root.join("stop.request").is_file());
         s.wait_stopped();assert!(!s.running());
+        clean(s);
+    }
+    #[test]
+    fn overview_guides_setup_and_only_confirms_the_current_aircraft() {
+        let mut s = isolated("overview");
+        assert_eq!(s.overview().heading, "Connection paused");
+        s.settings.connect = true;
+        s.discovery.multiple_gauges = true;
+        assert!(s.overview().action == Some(SetupAction::ChooseGauge));
+        fs::write(s.root.join("device.json"), b"{}").unwrap();
+        s.settings.source = Source::Dcs;
+        s.discovery.dcs_needs_folder = true;
+        assert!(s.overview().action == Some(SetupAction::SetUpDcs));
+
+        s.discovery.dcs_needs_folder = false;
+        s.discovery.simulator_running = Some(true);
+        s.automatic_profiles = true;
+        s.child = Some(Command::new("cmd.exe").args(["/C", "exit", "0"])
+            .creation_flags(0x08000000).spawn().unwrap());
+        {
+            let mut message = s.message.lock().unwrap();
+            message.telemetry = Some(TelemetryStatus::from_json(&serde_json::json!({
+                "state": "running", "aircraft": "F-5E-3"
+            })));
+            message.confirmed_profile = Some(("Previous aircraft".into(), Some("Different aircraft".into())));
+        }
+        let overview = s.overview();
+        assert_eq!(overview.heading, "Gauges live");
+        assert_eq!(overview.aircraft.as_deref(), Some("F-5E-3"));
+        assert_eq!(overview.profile, "Waiting for confirmation");
+        s.message.lock().unwrap().confirmed_profile = Some(("Tiger II".into(), Some("F-5E-3".into())));
+        assert_eq!(s.overview().profile, "Tiger II · Confirmed");
+        s.stop();
+        assert!(s.overview().aircraft.is_none());
         clean(s);
     }
     #[test]
@@ -663,7 +1138,16 @@ mod tests {
         let source=PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../integrations/dcs");
         for name in ["Install-DCS-Export.ps1","RoundInstrumentsExport.lua","RoundInstrumentsProfiles.rfi"] { fs::copy(source.join(name),helpers.join(name)).unwrap(); }
         let saved=s.root.join("DCS fixture");fs::create_dir_all(saved.join("Config")).unwrap();fs::create_dir(saved.join("Logs")).unwrap();
-        s.install_dcs_export(saved.clone()).unwrap();
+        s.discovery.saved_games = vec![saved.clone(), s.root.join("Other DCS folder")];
+        s.prepare_dcs_export(false);
+        assert!(s.dcs_install.is_none());
+        assert!(s.discovery.dcs_status.starts_with("Multiple"));
+        s.discovery.saved_games.pop();
+        s.prepare_dcs_export(true);
+        assert!(s.dcs_install.is_none());
+        assert!(!saved.join("Scripts").exists());
+        s.prepare_dcs_export(false);
+        assert!(s.dcs_install.is_some());
         assert!(s.install_dcs_export(saved.clone()).is_err());
         let deadline=Instant::now()+Duration::from_secs(10);
         while s.dcs_install.is_some() && Instant::now()<deadline { s.tick();std::thread::sleep(Duration::from_millis(25)); }
@@ -684,7 +1168,7 @@ mod tests {
         let mut p=aircraft_profiles::Profile::new(instrument_core::device::Uuid::parse("00000000-0000-4000-8000-000000000013").unwrap());
         p.aircraft.package="test".into();p.aircraft.variant="test".into();
         let one=store.save(&p,None).unwrap();store.set_active(&one).unwrap();
-        let mut s=Supervisor {root:root.clone(),bin:root.clone(),settings:Settings{connect:false,..Settings::default()},child:None,stop_at:None,retry:Instant::now(),failures:0,message:Arc::default(),active_profile:None,automatic_profiles:false,catalog_stamp:Vec::new(),profile_check:Instant::now(),profile_blocked:false,dcs_install:None,dcs_install_directory:None};
+        let mut s = Supervisor::new(root.clone(), root.clone(), Settings { connect: false, ..Settings::default() });
         s.tick();assert_eq!(s.active_profile,Some(one.clone()));assert!(s.child.is_none());
         let two=store.save(&one,Some(&one)).unwrap();s.profile_check=Instant::now();s.tick();assert_eq!(s.active_profile,Some(two));
         store.clear_active().unwrap();s.profile_check=Instant::now();s.tick();assert!(s.active_profile.is_none());assert!(!s.profile_blocked);
@@ -697,6 +1181,7 @@ mod tests {
         assert!(simulator_identity(r#"SIMULATOR {"name":"bad","application_version":[1],"simconnect_version":[10,0,0,0]}"#).is_none());
         let old: Settings=serde_json::from_str(r#"{"version":1,"dll":null,"connect":true,"writeback":true}"#).unwrap();
         assert!(old.use_bundled_runtime);
+        assert!(old.detect_simulator);
     }
     use super::*;
     #[test]
@@ -729,25 +1214,16 @@ mod tests {
         .unwrap();
         fs::write(root.join("SimConnect.dll"), b"test placeholder").unwrap();
         fs::write(root.join("device.json"), b"{}").unwrap();
-        let mut supervisor = Supervisor {
-            automatic_profiles:false,catalog_stamp:Vec::new(),
-            root: root.clone(),
-            bin: root.clone(),
-            settings: Settings {
+        let mut supervisor = Supervisor::new(
+            root.clone(),
+            root.clone(),
+            Settings {
                 dll: Some(root.join("SimConnect.dll")),
+                detect_simulator: false,
                 ..Settings::default()
             },
-            child: None,
-            stop_at: None,
-            retry: Instant::now(),
-            failures: 0,
-            message: Arc::default(),
-            active_profile: None,
-            profile_check: Instant::now(),
-            profile_blocked: false,
-            dcs_install: None,
-            dcs_install_directory: None,
-        };
+        );
+        supervisor.discovery.scan_at = Instant::now() + Duration::from_secs(60);
         supervisor.tick();
         assert!(supervisor.running());
         let deadline = Instant::now() + Duration::from_secs(3);

@@ -2,6 +2,10 @@
 #[cfg(windows)]
 mod supervisor;
 #[cfg(windows)]
+mod discovery;
+#[cfg(windows)]
+mod dashboard;
+#[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 mod profile_window;

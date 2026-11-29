@@ -1,7 +1,8 @@
 # DCS with your connected Round Instruments hardware
 
-For Test.20, follow `START-HERE.txt` in the package or the [Test.20 setup
-guide](HOST-TEST-20.md) in the repository. The steps below document Test.15.
+Follow `START-HERE.txt` in your package for the current setup. The
+[Test.22 setup guide](HOST-TEST-22.md) describes the tray window and automatic
+DCS export setup. The steps below document Test.15.
 
 For the Flaming Cliffs F-15C, start with the [test.15 F-15C guide](DCS-F15C-TEST.md).
 Its Mach/MSL features need the new firmware. The Hornet workflow below works

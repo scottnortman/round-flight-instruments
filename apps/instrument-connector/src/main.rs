@@ -24,6 +24,7 @@ use std::{
 const HELP: &str = r#"Round Instruments native connector (development milestone)
   instrument-connector devices
   instrument-connector enroll --port COM5 --config device.json
+  instrument-connector probe --port COM5 --usb-serial SERIAL
   instrument-connector run --config device.json --msfs --dll PATH [--writeback]
   instrument-connector run --desktop PATH_TO_DESKTOP_CLI --synthetic 5
   instrument-connector run --desktop PATH_TO_DESKTOP_CLI --replay FILE
@@ -70,7 +71,7 @@ fn options(args: &[String]) -> io::Result<BTreeMap<String, String>> {
         let val = match key.as_str() {
             "--msfs" | "--writeback" | "--diagnostics" | "--frame-timing" | "--switch-demo"
             | "--sixpack" | "--app-status" => String::new(),
-            "--port" | "--config" | "--dll" | "--desktop" | "--synthetic" | "--replay"
+            "--port" | "--usb-serial" | "--config" | "--dll" | "--desktop" | "--synthetic" | "--replay"
             | "--gauge-profile" | "--profiles" | "--dcs-saved-games" | "--log-dir" | "--duration" | "--stop-file" | "--synthetic-age-ms" | "--dcs" => it
                 .next()
                 .filter(|v| !v.starts_with("--"))
@@ -114,6 +115,18 @@ fn run() -> io::Result<()> {
         }
         return Ok(());
     }
+    if mode == "probe" && opts.len() == 2 {
+        let port = opts.get("--port").ok_or_else(|| io::Error::other("--port required"))?;
+        let serial = opts.get("--usb-serial").ok_or_else(|| io::Error::other("--usb-serial required"))?;
+        let candidates = config::candidates()?;
+        let mut matches = candidates.iter().filter(|candidate| candidate.serial.as_ref() == Some(serial));
+        if matches.next().is_none_or(|candidate| !candidate.port.eq_ignore_ascii_case(port))
+            || matches.next().is_some()
+        {
+            return Err(io::Error::other("UART identity changed or is ambiguous"));
+        }
+        return transport::TextDevice::probe(transport::SerialWire::open(port)?);
+    }
     if mode == "enroll" && opts.len() == 2 {
         let port = opts
             .get("--port")
@@ -125,7 +138,7 @@ fn run() -> io::Result<()> {
         println!("Enrolled USB identity in {path}; no device commands sent.");
         return Ok(());
     }
-    if mode != "run" || opts.contains_key("--port") {
+    if mode != "run" || opts.contains_key("--port") || opts.contains_key("--usb-serial") {
         return Err(io::Error::other(HELP));
     }
     let msfs = opts.contains_key("--msfs");

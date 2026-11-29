@@ -1,21 +1,81 @@
 //! Read installed aircraft metadata without loading simulator code.
-use aircraft_profiles::{aircraft_bindings, Profile, Simulator};
+use aircraft_profiles::{
+    aircraft_bindings,
+    store::{DiscoveryResult, Store},
+    AirspeedScale, Profile, Simulator,
+};
 use instrument_core::device::Uuid;
 use std::{
     env, fs,
     io::{self, Read},
     os::windows::ffi::OsStringExt,
     path::{Path, PathBuf},
+    sync::mpsc::{self, Receiver},
+    thread,
+    time::Duration,
 };
-use windows_sys::Win32::{Foundation::ERROR_SUCCESS, System::Registry::*};
+use windows_sys::Win32::{
+    Foundation::ERROR_SUCCESS,
+    System::{Com::CoCreateGuid, Registry::*},
+};
 
-pub(crate) struct Scan {
-    pub simulator: Simulator,
-    pub dcs_saved_games: Option<PathBuf>,
+pub(crate) fn uuid() -> io::Result<Uuid> {
+    let mut id = windows_sys::core::GUID::default();
+    // SAFETY: live GUID output. CoCreateGuid does not need a COM apartment.
+    if unsafe { CoCreateGuid(&mut id) } < 0 {
+        return Err(io::Error::other("Could not generate a profile UUID."));
+    }
+    let mut bytes = [0; 16];
+    bytes[..4].copy_from_slice(&id.data1.to_be_bytes());
+    bytes[4..6].copy_from_slice(&id.data2.to_be_bytes());
+    bytes[6..8].copy_from_slice(&id.data3.to_be_bytes());
+    bytes[8..].copy_from_slice(&id.data4);
+    Ok(Uuid::v4(bytes))
+}
+
+pub(crate) fn start_catalog_scan(
+    root: PathBuf,
+    saved_games: Vec<PathBuf>,
+    custom: Option<PathBuf>,
+) -> io::Result<Receiver<io::Result<DiscoveryResult>>> {
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .name("aircraft-catalog".into())
+        .spawn(move || {
+            let scan = |simulator| {
+                Scan {
+                    simulator,
+                    dcs_saved_games: saved_games.clone(),
+                }
+                .discover(custom.clone(), uuid)
+            };
+            let result = (|| {
+                let mut profiles = scan(Simulator::Dcs)?;
+                profiles.extend(scan(Simulator::Msfs2020)?);
+                let store = Store::open(root)?;
+                // An editor or connector can briefly hold the shared profile lock.
+                for _ in 0..10 {
+                    match store.add_discovered(profiles.clone()) {
+                        Err(error) if error.raw_os_error() == Some(32) => {
+                            thread::sleep(Duration::from_millis(50));
+                        }
+                        result => return result,
+                    }
+                }
+                store.add_discovered(profiles)
+            })();
+            let _ = sender.send(result);
+        })?;
+    Ok(receiver)
+}
+
+struct Scan {
+    simulator: Simulator,
+    dcs_saved_games: Vec<PathBuf>,
 }
 
 impl Scan {
-    pub fn discover(
+    fn discover(
         &self,
         folder: Option<PathBuf>,
         uuid: impl Fn() -> io::Result<Uuid>,
@@ -73,11 +133,18 @@ impl Scan {
                                 let Some(config) = read_text(&model.join("aircraft.cfg")) else {
                                     continue;
                                 };
+                                let airspeed = read_text(&model.join("flight_model.cfg"))
+                                    .as_deref()
+                                    .and_then(msfs_airspeed_scale);
                                 for titles in msfs_titles(&config).chunks(32) {
                                     let mut p = Profile::new(uuid()?);
                                     p.name = titles[0].chars().take(100).collect();
                                     p.aircraft.package = package_name.clone();
                                     p.aircraft.variant = model_name.clone();
+                                    if let Some(full_scale) = airspeed {
+                                        p.gauges.airspeed.full_scale_kias = full_scale;
+                                        p.gauges.airspeed.scale = AirspeedScale::Linear;
+                                    }
                                     let mut bindings = aircraft_bindings::msfs_standard();
                                     bindings.identifiers = titles.to_vec();
                                     p.bindings = Some(bindings);
@@ -96,6 +163,38 @@ impl Scan {
         }
         Ok(profiles)
     }
+}
+
+fn msfs_airspeed_scale(config: &str) -> Option<u16> {
+    let mut reference_speeds = false;
+    let mut indicator_max = None;
+    let mut indicated_max = None;
+    for line in config
+        .lines()
+        .map(|line| line.split(';').next().unwrap_or("").trim())
+    {
+        if let Some(section) = line
+            .strip_prefix('[')
+            .and_then(|line| line.strip_suffix(']'))
+        {
+            reference_speeds = section.trim().eq_ignore_ascii_case("REFERENCE SPEEDS");
+        } else if let Some((key, value)) = line.split_once('=').filter(|_| reference_speeds) {
+            let speed = value
+                .trim()
+                .parse::<f32>()
+                .ok()
+                .filter(|value| (40.0..=1000.0).contains(value));
+            match key.trim().to_ascii_lowercase().as_str() {
+                "airspeed_indicator_max" => indicator_max = speed,
+                "max_indicated_speed" => indicated_max = speed,
+                _ => {}
+            }
+        }
+    }
+    let speed = indicator_max.or(indicated_max)?;
+    // Firmware supports scale maxima in 10 KIAS increments. These values
+    // describe the display, so they cannot establish V-speed markings.
+    Some((speed / 10.0).ceil() as u16 * 10)
 }
 
 fn directories(path: &Path) -> Vec<PathBuf> {
@@ -426,6 +525,11 @@ mod tests {
             "[FLTSIM.0]\ntitle=Exact Fixture\n[FLTSIM.1]\ntitle=Exact Livery\n",
         )
         .unwrap();
+        fs::write(
+            model.join("flight_model.cfg"),
+            "[REFERENCE SPEEDS]\nmax_indicated_speed = 310\nairspeed_indicator_max = 287 ; KIAS\n[OTHER]\nairspeed_indicator_max=400\n",
+        )
+        .unwrap();
 
         let count = Cell::new(0u8);
         let uuid = || {
@@ -434,11 +538,11 @@ mod tests {
         };
         let dcs_scan = Scan {
             simulator: Simulator::Dcs,
-            dcs_saved_games: Some(saved),
+            dcs_saved_games: vec![saved],
         };
         let msfs_scan = Scan {
             simulator: Simulator::Msfs2020,
-            dcs_saved_games: None,
+            dcs_saved_games: Vec::new(),
         };
         let store = Store::open(root.join("profiles")).unwrap();
         assert_eq!(
@@ -468,6 +572,9 @@ mod tests {
         assert!(catalog.selected("Fixture-Jet").is_some());
         let original = catalog.selected("Exact Livery").unwrap();
         assert_eq!(original.aircraft.package, "fixture-package");
+        assert_eq!(original.gauges.airspeed.full_scale_kias, 290);
+        assert_eq!(original.gauges.airspeed.scale, AirspeedScale::Linear);
+        assert_eq!(original.gauges.airspeed.limits, None);
         let mut edit = original.clone();
         edit.name = "My edited profile".into();
         let edit = store.save(&edit, Some(original)).unwrap();

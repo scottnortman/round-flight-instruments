@@ -36,12 +36,12 @@ Name: startup; Description: "Start Round Instruments when I sign in"; Flags: che
 [Files]
 Source: "{#PackageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 [Icons]
-Name: "{group}\Round Instruments"; Filename: "{app}\instrument-tray.exe"
+Name: "{group}\Round Instruments"; Filename: "{app}\instrument-tray.exe"; Parameters: "--show"
 Name: "{group}\Setup instructions"; Filename: "{app}\START-HERE.txt"
 Name: "{group}\DCS hardware setup"; Filename: "{app}\DCS-HARDWARE-SETUP.txt"
 [Registry]
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "RoundFlightInstruments"; ValueData: """{app}\instrument-tray.exe"""; Tasks: startup; Flags: uninsdeletevalue
 [Run]
-Filename: "{app}\instrument-tray.exe"; Description: "Start Round Instruments"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\instrument-tray.exe"; Parameters: "--show"; Description: "Start Round Instruments"; Flags: nowait postinstall skipifsilent
 [UninstallRun]
 Filename: "{app}\instrument-tray.exe"; Parameters: "--quit"; Flags: runhidden skipifdoesntexist; RunOnceId: "StopTray"

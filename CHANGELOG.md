@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.3.1-test.22] - 2026-11-28 (local test build)
+
+- Open a compact live window from the tray icon. See the simulator, aircraft,
+  gauge connection and acknowledged profile, with a setup action when needed.
+- Browse discovered aircraft and their dial ranges without opening the
+  profile editor. Keep editing, manual settings and diagnostics available.
+
+## [0.3.1-test.21] - 2026-11-28 (local test build)
+
+- Detect the running simulator and verify a single connected gauge before
+  enrolling it. Keep manual simulator and gauge selection under Settings.
+- Prepare DCS export automatically when one initialized Saved Games folder is
+  available and DCS is closed. Show setup status and manual recovery options
+  in the tray.
+- Scan aircraft in the background and add exact-match profiles while
+  preserving saved edits. Use available MSFS airspeed display metadata to
+  set the dial range.
+
 ## [0.3.0] - 2026-11-28
 
 - Add read-only DCS World support alongside MSFS 2020, with exporter setup and

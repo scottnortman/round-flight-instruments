@@ -116,6 +116,26 @@ pub struct TextDevice<W: Wire> {
     negotiating: bool,
 }
 impl<W: Wire> TextDevice<W> {
+    /// Identify the board before enrolling it. Keep echo and the live source as-is.
+    pub fn probe(wire: W) -> io::Result<()> {
+        let mut device = Self {
+            wire,
+            poisoned: false,
+            restore_echo: false,
+            negotiating: true,
+        };
+        let reply = device.request("protocol capabilities")?;
+        let supported = reply.strip_prefix("OK capabilities ").is_some_and(|fields| {
+            fields.split_ascii_whitespace().any(|field| {
+                field.strip_prefix("protocols=").is_some_and(|protocols| protocols.split(',').any(|p| p == "T2"))
+            }) && fields.split_ascii_whitespace().any(|field| field == "active_only=true")
+        });
+        if supported {
+            Ok(())
+        } else {
+            Err(io::Error::other("UART device did not report the Round Instruments protocol"))
+        }
+    }
     pub fn connect(wire: W) -> io::Result<Self> {
         let mut device = Self {
             wire,
@@ -449,6 +469,25 @@ mod tests {
         assert!(device.request("status").is_err());
         drop(device);
         assert_eq!(writes.get(), 3);
+    }
+    #[test]
+    fn probe_confirms_t2_without_changing_echo_or_source() {
+        for (reply, expected) in [
+            ("OK capabilities protocols=T1,T2 active_only=true\n", true),
+            ("OK capabilities protocols=T1 active_only=true\n", false),
+            ("OK echo=on\n", false),
+        ] {
+            let writes = Rc::new(Cell::new(0));
+            let wire = Fake {
+                writes: writes.clone(),
+                lines: [
+                    Ok(b"protocol capabilities\n".to_vec()),
+                    Ok(reply.as_bytes().to_vec()),
+                ].into(),
+            };
+            assert_eq!(TextDevice::probe(wire).is_ok(), expected);
+            assert_eq!(writes.get(), 1);
+        }
     }
     #[test]
     fn response_framing_rejects_truncation_and_non_ascii() {
