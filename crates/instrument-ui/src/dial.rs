@@ -6,6 +6,7 @@ use instrument_core::{Quality, Reading};
 pub(crate) const FACE: u16 = rgb(8, 11, 14);
 pub(crate) const MARK: u16 = rgb(238, 240, 230);
 pub(crate) const RED: u16 = rgb(255, 103, 103);
+pub(crate) const SOURCE_LABEL_SIZE: f32 = 14.;
 pub(crate) fn validate(r: Reading, q: Quantity, ttl: u64) -> (Option<f32>, Quality) {
     let mut quality = r.quality;
     if quality == Quality::Valid {

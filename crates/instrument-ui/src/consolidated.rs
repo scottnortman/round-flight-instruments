@@ -96,7 +96,7 @@ pub fn draw<T: Target>(target: &mut T, s: Snapshot) {
     crate::attitude::draw_combined(&mut viewport, s.attitude_model());
     let mut c = Canvas::new(target);
     c.polygon(&[(229., 86.), (251., 86.), (240., 101.)], YELLOW);
-    c.text(240., 70., 12., s.source_label, WHITE);
+    c.text(240., 70., 10., s.source_label, WHITE);
     if let Some(reading) = s.mach {
         let mut text = Text::new();
         if let Some(mach) = crate::airspeed::mach_value(reading) {
@@ -247,12 +247,12 @@ fn draw_heading<T: Target>(c: &mut Canvas<T>, heading: Option<f32>) {
     }
     c.rect(205., 328., 70., 16., FACE);
     c.text_on(240., 338., 11., "MAG HDG", (WHITE, FACE));
-    c.polygon(&[(236., 346.), (244., 346.), (240., 352.)], YELLOW);
     let mut text = Text::new();
     let _ = write!(text, "{:03.0}", libm::roundf(heading) % 360.);
     c.text_on(240., 376., 22., text.str(), (GREEN, FACE));
     c.rect(210., 389., 60., 15., FACE);
     c.text_on(240., 398., 10., "DEG MAG", (WHITE, FACE));
+    c.polygon(&[(236., 346.), (244., 346.), (240., 352.)], YELLOW);
 }
 fn draw_turn<T: Target>(c: &mut Canvas<T>, s: Snapshot) {
     let turn = s.turn_model();
@@ -282,19 +282,6 @@ fn draw_turn<T: Target>(c: &mut Canvas<T>, s: Snapshot) {
 }
 fn draw_vsi<T: Target>(c: &mut Canvas<T>, model: crate::vsi::Vsi) {
     if let Some(fpm) = model.fpm {
-        if let Some(angle) = model.needle_deg {
-        let angle = angle.to_radians();
-        c.stroke(
-            (348., 364.),
-            (
-                348. + 28. * libm::sinf(angle),
-                364. - 28. * libm::cosf(angle),
-            ),
-            2.,
-            GREEN,
-        );
-        c.circle(348., 364., 3., GREEN);
-        }
         let mut text = Text::new();
         let _ = write!(text, "{fpm:+.0}");
         c.text_on(
@@ -306,6 +293,16 @@ fn draw_vsi<T: Target>(c: &mut Canvas<T>, model: crate::vsi::Vsi) {
         );
         if model.over_range {
             c.text_on(348., 351., 10., "OVER", (YELLOW, FACE));
+        }
+        if let Some(angle) = model.needle_deg {
+            let angle = angle.to_radians();
+            c.stroke(
+                (348., 364.),
+                (348. + 28. * libm::sinf(angle), 364. - 28. * libm::cosf(angle)),
+                2.,
+                GREEN,
+            );
+            c.circle(348., 364., 3., GREEN);
         }
     } else {
         c.text_on(348., 389., 17., "---", (RED, FACE));
@@ -462,18 +459,16 @@ mod tests {
             for y in 0..480 {
                 for x in 0..480 {
                     let r = crate::visibility::ALTITUDE;
-                    if !r.contains(x, y) {
+                    if !r.contains(x, y) || x == 124 || x == 355 || y == 284 || y == 323 {
                         assert_eq!(
                             expected[y as usize * 480 + x as usize],
                             visible[y as usize * 480 + x as usize]
                         );
-                    } else if x == 124 || x == 355 || y == 284 || y == 323 {
-                        assert_eq!(expected[y as usize * 480 + x as usize], WHITE);
                     }
                 }
             }
+            assert_eq!(expected[300 * 480 + 240], WHITE, "altitude window masked the hand");
             if s.altitude_hidden {
-                assert_eq!(expected[300 * 480 + 240], WHITE, "hidden window masked the hand");
                 assert_eq!(expected[300 * 480 + 130], rgb(9,14,19), "hidden window left its fill");
             }
         }

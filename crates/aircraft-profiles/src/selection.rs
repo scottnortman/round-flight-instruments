@@ -9,12 +9,26 @@ pub struct Catalog {
     default_dcs: Option<Profile>,
 }
 impl Catalog {
-    pub fn new(profiles: Vec<Profile>, manual: bool) -> io::Result<Self> {
+    pub fn new(mut profiles: Vec<Profile>, manual: bool) -> io::Result<Self> {
         if profiles.len() > crate::MAX_PROFILES || (manual && profiles.len() > 1) {
             return Err(io::Error::other("Invalid aircraft profile catalog size."));
         }
-        for p in &profiles {
+        for p in &mut profiles {
             p.live()?;
+            if p.aircraft.simulator == Simulator::Dcs {
+                use aircraft_bindings::{dcs_standard, f5, legacy_f5, phantom, F4E, F5_FULL};
+                // Upgrade the exact plans shipped by earlier scans at runtime.
+                // Keep the saved profile and all of its display settings intact.
+                if let Some(bindings) = &p.bindings {
+                    if bindings.matches(F4E) && *bindings == dcs_standard(F4E) {
+                        p.bindings = Some(phantom());
+                    } else if bindings.matches(F5_FULL)
+                        && (*bindings == legacy_f5() || *bindings == dcs_standard(F5_FULL))
+                    {
+                        p.bindings = Some(f5());
+                    }
+                }
+            }
         }
         // Reject ambiguity before opening simulator/device, not after a flight starts.
         if !manual {
@@ -66,7 +80,7 @@ impl Catalog {
         profiles.extend(preferred);
         let mut catalog = Self::new(profiles, false)?;
         if simulator == Simulator::Dcs {
-            use aircraft_bindings::{DCS_DEFAULT_ID, F5_FC, F5_FULL};
+            use aircraft_bindings::{DCS_DEFAULT_ID, F4E, F5_FC, F5_FULL};
             use instrument_core::device::Uuid;
             let preset = |identity, id| {
                 let mut profile = Profile::dcs_aircraft(Uuid::v4([id; 16]), identity, "DCS World");
@@ -76,6 +90,7 @@ impl Catalog {
             catalog.stock = ["F-15C", "FA-18C_hornet", F5_FULL, F5_FC]
                 .into_iter().enumerate().map(|(i, id)| preset(id, 0xe0 + i as u8)).collect();
             catalog.default_dcs = Some(preset(DCS_DEFAULT_ID, 0xe4));
+            catalog.stock.push(preset(F4E, 0xe5));
         }
         Ok(catalog)
     }
@@ -136,6 +151,40 @@ mod tests {
             .unwrap()
             .selected("Legacy manual identity")
             .is_some());
+    }
+
+    #[test]
+    fn phantom_upgrade_preserves_saved_display_settings_and_custom_bindings() {
+        use aircraft_bindings::{dcs_standard, phantom, F4E};
+        let mut saved = Profile::dcs_aircraft(Uuid::v4([7; 16]), F4E, "F-4E");
+        saved.bindings = Some(dcs_standard(F4E));
+        saved.gauges.airspeed.full_scale_kias = 850;
+        saved.revision = 3;
+        let catalog = Catalog::automatic(Vec::new(), Simulator::Dcs, Some(saved.clone())).unwrap();
+        let selected = catalog.selected(F4E).unwrap();
+        assert_eq!(selected.bindings, Some(phantom()));
+        assert_eq!(selected.gauges, saved.gauges);
+        assert_eq!(selected.revision, saved.revision);
+
+        saved.bindings.as_mut().unwrap().reference = "Custom Phantom binding".into();
+        let custom = Catalog::automatic(Vec::new(), Simulator::Dcs, Some(saved.clone())).unwrap();
+        assert_eq!(custom.selected(F4E), Some(&saved));
+    }
+
+    #[test]
+    fn tiger_upgrade_keeps_saved_gauges_and_uses_the_new_export_plan() {
+        use aircraft_bindings::{dcs_standard, f5, legacy_f5, F5_FULL};
+        for old in [legacy_f5(), dcs_standard(F5_FULL)] {
+            let mut saved = Profile::dcs_aircraft(Uuid::v4([7; 16]), F5_FULL, "F-5E");
+            saved.bindings = Some(old);
+            saved.gauges.airspeed.full_scale_kias = 720;
+            saved.revision = 3;
+            let catalog = Catalog::automatic(vec![saved.clone()], Simulator::Dcs, None).unwrap();
+            let mut upgraded = saved;
+            upgraded.bindings = Some(f5());
+            assert_eq!(catalog.selected(F5_FULL), Some(&upgraded));
+            assert!(catalog.bindings(Simulator::Dcs).contains(&f5()));
+        }
     }
 
     #[test]

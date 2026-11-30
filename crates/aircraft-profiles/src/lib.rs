@@ -236,11 +236,12 @@ impl Profile {
     }
     /// The same defaults are used for installed profiles and live discovery.
     pub fn dcs_aircraft(id: Uuid, identity: &str, package: &str) -> Self {
-        use aircraft_bindings::{DCS_DEFAULT_ID, F5_FC, F5_FULL};
+        use aircraft_bindings::{DCS_DEFAULT_ID, F4E, F5_FC, F5_FULL};
         if identity == "F-15C" {
             return Self::f15c(id);
         }
         let (name, speed, bindings) = match identity {
+            F4E => ("F-4E Phantom II", 1000, aircraft_bindings::phantom()),
             F5_FULL => ("F-5E Tiger II", 850, aircraft_bindings::f5()),
             F5_FC => ("F-5E Flaming Cliffs", 850, aircraft_bindings::dcs_standard(identity)),
             "FA-18C_hornet" => ("F/A-18C Hornet", 1000, aircraft_bindings::hornet()),

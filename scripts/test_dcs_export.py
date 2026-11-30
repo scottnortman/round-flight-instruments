@@ -196,7 +196,7 @@ end
     def test_f5_uses_cockpit_arguments_only_for_the_full_fidelity_identity(self):
         self.vm.execute('''
 name='F-5E-3'
-panel_args={[11]=.1,[520]=.7,[10]=.345,[56]=.3,[57]=0,[58]=.7,[59]=.2}
+panel_args={[3]=-.35,[11]=.1,[520]=.7,[10]=.345,[56]=.3,[57]=0,[58]=.7,[59]=.2}
 panel_reads=0
 function LoGetSelfData() return {Name=name,Heading=.75} end
 function GetDevice(id)
@@ -205,17 +205,45 @@ function GetDevice(id)
 end
 function LoGetAltitudeAboveSeaLevel() return 3048 end
 function LoGetBasicAtmospherePressure() return 735 end
-function LoGetSlipBallPosition() return -.3 end
 ''')
         full = self.frame()
         self.assertEqual(full[0], 'RFI_DCS4')
+        self.assertEqual(float(full[13]), -.35)
+        self.assertEqual(full[15], '-')
         self.assertEqual([float(v) for v in full[17:]], [.1, .7, .345, .3, 0., .7, .2])
-        self.vm.execute("name='F-5E-3_FC'")
+        self.vm.execute("name='F-5E-3_FC'; function LoGetSlipBallPosition() return -.3 end")
         fc = self.frame()
         self.assertNotEqual(full[7], fc[7])
         self.assertEqual(float(fc[13]), 3048.)
+        self.assertEqual(float(fc[15]), -.3)
         self.assertEqual(float(fc[-1]), 735.)
-        self.assertEqual(self.vm.globals().panel_reads, 7)
+        self.assertEqual(self.vm.globals().panel_reads, 8)
+
+    def test_phantom_reads_the_pilot_ball_when_generic_slip_is_unavailable(self):
+        self.vm.execute('''
+name='F-4E-45MC'
+ball=-.35
+panel_reads=0
+function LoGetSelfData() return {Name=name,Heading=.75} end
+function GetDevice(id)
+    assert(id==0)
+    return {get_argument_value=function(self,arg)
+        assert(arg==420)
+        panel_reads=panel_reads+1
+        return ball
+    end}
+end
+''')
+        fields = self.frame()
+        self.assertEqual(bytes.fromhex(fields[5]).decode(), 'F-4E-45MC')
+        self.assertEqual(float(fields[15]), -.35)
+        self.assertEqual(float(fields[16]), .75)
+        self.vm.execute("ball=0")
+        self.assertEqual(float(self.frame()[15]), 0)
+        self.assertEqual(self.frame(advance=False)[15], '-')
+        self.vm.execute("name='F-15C'; function LoGetSlipBallPosition() return .2 end")
+        self.assertEqual(float(self.frame()[15]), .2)
+        self.assertEqual(self.vm.globals().panel_reads, 2)
 
     def test_hornet_pause_stop_and_missing_panel_clear_cockpit_values(self):
         self.hornet()

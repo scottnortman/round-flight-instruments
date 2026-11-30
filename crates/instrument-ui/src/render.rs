@@ -304,41 +304,13 @@ impl<'a> CachedRenderer<'a> {
         let key = (
             snapshot.selected,
             pattern,
-            if snapshot.selected == Instrument::Attitude {
-                snapshot.source_label
-            } else if snapshot.airspeed_demo_limits() {
+            if snapshot.airspeed_demo_limits() {
                 "C172S DEMO"
             } else {
                 ""
             },
         );
         if self.key != Some(key) {
-            if self.width == 480 && self.height == 480 && !pattern
-                && snapshot.selected == Instrument::Attitude
-                && self.foreground_count.is_some()
-                && self.key.is_some_and(|(view, pattern, old)|
-                    view == Instrument::Attitude && !pattern && old.len() <= 12)
-                && snapshot.source_label.len() <= 12
-            {
-                // A source change only changes this opaque caption. Rescanning
-                // the entire face here used over 100 ms of a live sample's lease.
-                crate::attitude::refresh_caption(self.background, snapshot.source_label);
-                if self.compact_foreground {
-                    let mut offset = 0;
-                    let pixels = self.foreground_pixels.as_deref_mut().unwrap();
-                    let runs = self.foreground_runs.as_deref().unwrap();
-                    for run in &runs[..self.foreground_count.unwrap()] {
-                        let start = run.start as usize;
-                        let len = run.len as usize;
-                        if (362..435).contains(&(start / 480)) {
-                            pixels[offset..offset + len].copy_from_slice(&self.background[start..start + len]);
-                        }
-                        offset += len;
-                    }
-                }
-                self.key = Some(key);
-                return true;
-            }
             let Some(mut fb) =
                 crate::raster::Framebuffer::new(self.background, self.width, self.height)
             else {
@@ -359,7 +331,6 @@ impl<'a> CachedRenderer<'a> {
                         self.background,
                         self.width,
                         self.height,
-                        snapshot.source_label,
                         runs,
                     );
                 }
@@ -591,7 +562,7 @@ pub fn draw_profile_preview(
     match snapshot.selected {
         Instrument::Airspeed=>{
             crate::airspeed::preview_background(&mut fb,airspeed);
-            crate::airspeed::draw(&mut fb,crate::airspeed::model_with_profile(snapshot.ias,1000,airspeed),snapshot.source_label);
+            crate::airspeed::draw(&mut fb,crate::airspeed::model_with_profile(snapshot.ias,1000,airspeed),snapshot.source_label,snapshot.mach);
         }
         Instrument::Vsi=>{
             crate::vsi::preview_background(&mut fb,vsi);
@@ -753,8 +724,7 @@ fn draw_gauge_overlay<T: Target>(target: &mut T, s: Snapshot) {
     if s.selected==Instrument::Heading {crate::heading::draw(target,s.heading_model(),s.source_label);return;}
     if s.selected==Instrument::Vsi {crate::vsi::draw(target,s.vsi_model(),s.source_label);return;}
     if s.selected == Instrument::Airspeed {
-        crate::airspeed::draw(target, s.airspeed_model(), s.source_label);
-        crate::airspeed::draw_mach(target, s.mach);
+        crate::airspeed::draw(target, s.airspeed_model(), s.source_label, s.mach);
         return;
     }
     if s.selected == Instrument::Turn {
@@ -798,6 +768,37 @@ fn draw_gauge_overlay<T: Target>(target: &mut T, s: Snapshot) {
         },
     ); }
     let m = s.model();
+    if m.hands_deg.is_some() {
+        let mut a = Text::new();
+        let _ = write!(a, "{:.0} FT", m.indicated_ft.unwrap_or(0.));
+        // Eight cells cover the full supported signed/baro-corrected range.
+        // Keep padding around the larger readout and clearance below Kollsman.
+        if !s.altitude_hidden {
+            c.rect(125., 285., 230., 38., ALTITUDE_PANEL);
+            c.text_bold_on(240., 307., 32., a.str(), (0, ALTITUDE_PANEL));
+            if s.atmosphere_reference.is_some() {
+                let label = if s.altitude_is_msl { "MSL ALT" } else { "EST PRESS ALT" };
+                c.rect(170., 324., 140., 18., 0);
+                c.text_on(240., 334., 11., label, (WHITE, 0));
+            }
+        }
+    } else {
+        // The cross and banner share the dial center. The font's ink sits
+        // above its cell center, so lower the lettering three pixels.
+        c.line((169.5, 190.), (310.5, 290.), 7., RED);
+        c.line((310.5, 190.), (169.5, 290.), 7., RED);
+        c.rect(143., 215., 194., 50., rgb(25, 15, 18));
+        c.text(240., 243., 24., "ALT DATA", RED);
+        let mut q = Text::new();
+        for ch in m.quality.name().bytes() {
+            let _ = q.write_char(ch.to_ascii_uppercase() as char);
+        }
+        c.text(240., 306., 19., q.str(), RED);
+    }
+    for (x, y, w, h) in [(124.,284.,232.,1.), (124.,323.,232.,1.), (124.,285.,1.,38.), (355.,285.,1.,38.)] {
+        c.rect(x, y, w, h, WHITE);
+    }
+    c.text(240., 351., crate::dial::SOURCE_LABEL_SIZE, s.source_label, WARN);
     if let Some([hundreds, thousands, tenthousands]) = m.hands_deg {
         c.line(
             point(-4., tenthousands),
@@ -854,36 +855,7 @@ fn draw_gauge_overlay<T: Target>(target: &mut T, s: Snapshot) {
         c.circle(240., 240., 17., rgb(85, 98, 110));
         c.circle(240., 240., 15., rgb(16, 23, 29));
         c.circle(240., 240., 5., rgb(60, 72, 81));
-        let mut a = Text::new();
-        let _ = write!(a, "{:.0} FT", m.indicated_ft.unwrap_or(0.));
-        // Eight cells cover the full supported signed/baro-corrected range.
-        // Keep padding around the larger readout and clearance below Kollsman.
-        if !s.altitude_hidden {
-            c.rect(125., 285., 230., 38., ALTITUDE_PANEL);
-            c.text_bold_on(240., 307., 32., a.str(), (0, ALTITUDE_PANEL));
-            if s.atmosphere_reference.is_some() {
-                let label = if s.altitude_is_msl { "MSL ALT" } else { "EST PRESS ALT" };
-                c.rect(170., 324., 140., 18., 0);
-                c.text_on(240., 334., 11., label, (WHITE, 0));
-            }
-        }
-    } else {
-        // The cross and banner share the dial center. The font's ink sits
-        // above its cell center, so lower the lettering three pixels.
-        c.line((169.5, 190.), (310.5, 290.), 7., RED);
-        c.line((310.5, 190.), (169.5, 290.), 7., RED);
-        c.rect(143., 215., 194., 50., rgb(25, 15, 18));
-        c.text(240., 243., 24., "ALT DATA", RED);
-        let mut q = Text::new();
-        for ch in m.quality.name().bytes() {
-            let _ = q.write_char(ch.to_ascii_uppercase() as char);
-        }
-        c.text(240., 306., 19., q.str(), RED);
     }
-    for (x, y, w, h) in [(124.,284.,232.,1.), (124.,323.,232.,1.), (124.,285.,1.,38.), (355.,285.,1.,38.)] {
-        c.rect(x, y, w, h, WHITE);
-    }
-    c.text(240., 351., 18., s.source_label, WARN);
     if m.indicated_ft.is_some() {
         if let Some(editor) = s.editor {
             draw_editor(&mut c, editor, s.external);
@@ -1783,6 +1755,28 @@ mod tests {
                 assert_eq!(buffers[i], expected, "source={label}, buffer={i}");
             }
         }
+    }
+    #[test]
+    fn hands_stay_in_front_of_airspeed_and_altitude_readouts() {
+        fn reading(value: f32) -> Reading {
+            Reading { value: Some(value), age_ms: Some(0), quality: Quality::Valid }
+        }
+        let app = instrument_core::App::new();
+        let mut snapshot = Snapshot::from_app(&app);
+        snapshot.external = true;
+        snapshot.source_label = "DCS WORLD";
+        let mut frame = std::vec![0; 480 * 480];
+
+        snapshot.selected = Instrument::Airspeed;
+        snapshot.ias = reading(0.);
+        snapshot.mach = Some(reading(0.2));
+        assert!(draw_frame(&mut frame, 480, 480, snapshot, false));
+        assert_eq!(frame[270 * 480 + 240], crate::dial::MARK, "needle tail over Mach window");
+
+        snapshot.selected = Instrument::Altimeter;
+        snapshot.altitude = reading(500.);
+        assert!(draw_frame(&mut frame, 480, 480, snapshot, false));
+        assert_eq!(frame[300 * 480 + 240], WHITE, "hundreds hand over altitude window");
     }
     #[test]
     fn invalid_frames_remove_pointer_at_all_supported_test_sizes() {

@@ -269,6 +269,7 @@ fn decode_profiled(bytes:&[u8],wall_ms:u64,bindings:&[aircraft_bindings::Binding
             // an older exporter. A custom plan needs a matching fingerprint.
             let common = bytes.starts_with(b"RFI_DCS1 ")
                 && (*binding == aircraft_bindings::dcs_standard(&name)
+                    || (name == aircraft_bindings::F4E && *binding == aircraft_bindings::phantom())
                     || (name == aircraft_bindings::F5_FULL && *binding == aircraft_bindings::f5()));
             if !legacy && !common {return None;}
           }
@@ -287,6 +288,19 @@ fn decode_profiled(bytes:&[u8],wall_ms:u64,bindings:&[aircraft_bindings::Binding
     } else if name == "F-15C" && *current == aircraft_bindings::f15c() {
         legacy = aircraft_bindings::legacy_f15c();
         (legacy.fingerprint() == fields[7]).then_some(&legacy)?
+    } else if name == aircraft_bindings::F5_FULL && *current == aircraft_bindings::f5() {
+        // The previous F-5E reader list used this slot for geometric altitude.
+        // Decode it with its own plan until DCS loads the new data file.
+        legacy = aircraft_bindings::legacy_f5();
+        (legacy.fingerprint() == fields[7]).then_some(&legacy)?
+    } else if name == aircraft_bindings::F4E && *current == aircraft_bindings::phantom() {
+        // DCS may still be running an older reader list during an upgrade.
+        legacy = aircraft_bindings::dcs_standard(&name);
+        if legacy.fingerprint() == fields[7] {
+            &legacy
+        } else {
+            generic.filter(|b| b.fingerprint() == fields[7])?
+        }
     } else {
         return None;
     };
@@ -389,6 +403,34 @@ mod tests {
     fn packet(sequence: u64) -> Packet {
         decode(wire(10, sequence, 1000, sequence).as_bytes(), 1020).unwrap()
     }
+    #[test]
+    fn older_phantom_reader_lists_keep_their_common_readings_until_reload() {
+        use aircraft_bindings::{dcs_standard, dcs_stock, DCS_DEFAULT_ID, F4E};
+        let stock = dcs_stock();
+        for plan in [dcs_standard(F4E), dcs_standard(DCS_DEFAULT_ID)] {
+            let wire = format!(
+                "RFI_DCS4 10 1 1000 1 462d34452d34354d43 running {} 0.1 -0.2 51.44444444 -0.1 5.08 3048 0.55 - 0.75 735",
+                plan.fingerprint(),
+            );
+            let packet = decode_profiled(wire.as_bytes(), 1020, &stock).unwrap();
+            let observation = Stream::new().accept(packet, 50).unwrap();
+            assert!((value(&observation, Quantity::IndicatedAirspeedKt) - 100.).abs() < 0.001);
+            assert_eq!(observation.measurements.get(Key::primary(Quantity::SlipBall)).unwrap().value, Value::Missing);
+        }
+    }
+    #[test]
+    fn older_tiger_reader_list_still_decodes_altitude_and_native_slip() {
+        use aircraft_bindings::{dcs_stock, legacy_f5};
+        let wire = format!(
+            "RFI_DCS4 10 1 1000 1 462d35452d33 running {} 0.1 -0.2 51.44444444 -0.1 5.08 3048 0.55 -.3 0.75 .1 .7 .345 .3 0 .7 .2",
+            legacy_f5().fingerprint(),
+        );
+        let packet = decode_profiled(wire.as_bytes(), 1020, &dcs_stock()).unwrap();
+        let observation = Stream::new().accept(packet, 50).unwrap();
+        assert_eq!(value(&observation, Quantity::IndicatedAltitudeFt), 17345.);
+        assert_eq!(value(&observation, Quantity::SlipBall), -0.3);
+    }
+
     #[test]
     fn f15c_extensions_are_supported_without_changing_legacy_aircraft() {
         let wire = "RFI_DCS3 10 1 1000 1 462d313543 running 0.1 -0.2 51.444444444 -0.1 5.08 3048 1.25 -0.3 0.75";

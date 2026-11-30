@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.3.1-test.25] - 2026-11-29 (local test build)
+
+- Read the full-fidelity F-5E Tiger II cockpit slip ball and use DCS native
+  slip as a fallback. Upgrade older stock bindings and retain saved gauge
+  settings. Keep the F-4E Phantom II cockpit slip-ball binding.
+- The original Test.25 Windows bundle includes Test.24 firmware. The VSI
+  firmware update moves UP and DN beside the zero tick and keeps both
+  labels outside the needle sweep.
+
+## [0.3.1-test.24] - 2026-11-29 (local test build)
+
+- Read the F-4E Phantom II pilot slip ball from the cockpit and upgrade
+  older automatic profiles while preserving their display settings.
+- Move VSI UP and DN labels out of the needle sweep.
+- Fit the Attitude source caption background to its smaller text.
+
+## [0.3.1-test.23] - 2026-11-29 (local test build)
+
+- Import MSFS airspeed bands from documented cockpit or complete reference
+  speed metadata. Follow an installed livery's base model and fill missing
+  bands in untouched scan profiles. Preserve saved edits.
+- Reduce source captions on all eight screens. Paint needles and pointers
+  above nearby instrument readouts and reference markings.
+
 ## [0.3.1-test.22] - 2026-11-28 (local test build)
 
 - Open a compact live window from the tray icon. See the simulator, aircraft,

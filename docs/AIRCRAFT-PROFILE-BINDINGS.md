@@ -98,6 +98,7 @@ reader, not an executable script inside a profile.
 | `linear` | `input`, `factor`, optional `offset` (0), optional positive `wrap`: input × factor + offset, then modulo wrap |
 | `sum` | 1–8 `terms`, optional `offset`; each term has `input`, `factor`, optional `digit_steps` to floor a normalized drum digit |
 | `heading_rate` | `input`, `factor` converting its heading to degrees; outputs only `turn_rate_dps` |
+| `first_valid` | `primary` and `fallback` indexes for two sources in the output's units. Uses the fallback if the primary is missing or outside its declared raw range. |
 | `standard_pressure_altitude` | `msl_m` and `reference_mmhg` indexes pointing to DCS `msl` and `atmosphere_pressure`. Outputs an estimated `pressure_altitude_ft` using the [U.S. Standard Atmosphere](https://ntrs.nasa.gov/citations/19770009539). |
 
 An optional mapping `failure: {"input": 6, "healthy": 0}` selects a raw failure

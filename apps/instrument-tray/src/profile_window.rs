@@ -682,13 +682,20 @@ impl Editor {
         } else if found.skipped > 0 {
             self.status(&format!("Added {} profiles. {} already covered. The catalog is full, so {} were skipped.", found.added, found.existing, found.skipped));
         } else {
-            if self.revision.is_none() && !self.dirty {
-                if let Some(profile) = self.catalog.first().cloned() {
+            if !self.dirty {
+                let profile = if self.revision.is_none() { self.catalog.first() } else {
+                    self.catalog.iter().find(|p| p.profile_uuid == self.draft.profile_uuid)
+                };
+                if let Some(profile) = profile.filter(|p| **p != self.draft).cloned() {
                     self.load(profile);
                     self.render_preview()?;
                 }
             }
-            self.status(&format!("Added {} profiles. {} already available.", found.added, found.existing));
+            if found.updated > 0 {
+                self.status(&format!("Added {} profiles. Filled airspeed bands in {} existing profiles.", found.added, found.updated));
+            } else {
+                self.status(&format!("Added {} profiles. {} already available.", found.added, found.existing));
+            }
         }
         Ok(())
     }

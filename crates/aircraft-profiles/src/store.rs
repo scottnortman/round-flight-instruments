@@ -20,6 +20,7 @@ pub struct Catalog {
 #[derive(Default)]
 pub struct DiscoveryResult {
     pub added: usize,
+    pub updated: usize,
     pub existing: usize,
     pub skipped: usize,
 }
@@ -147,7 +148,7 @@ impl Store {
         });
         Ok(result)
     }
-    /// Add profiles for exact identities the user has not already configured.
+    /// Add exact identities and fill missing limits in untouched scan results.
     pub fn add_discovered(&self, profiles: Vec<Profile>) -> io::Result<DiscoveryResult> {
         let _lock = self.lock()?;
         let mut catalog = self.list_unlocked()?;
@@ -155,6 +156,24 @@ impl Store {
         for mut profile in profiles {
             profile.validate()?;
             let simulator = profile.aircraft.simulator;
+            if simulator == crate::Simulator::Msfs2020 && profile.gauges.airspeed.limits.is_some() {
+                for existing in &mut catalog.profiles {
+                    if !is_unedited_msfs_scan(existing, &profile) {
+                        continue;
+                    }
+                    let mut updated = existing.clone();
+                    let airspeed = &mut updated.gauges.airspeed;
+                    airspeed.limits = profile.gauges.airspeed.limits;
+                    airspeed.limits_reference.clone_from(&profile.gauges.airspeed.limits_reference);
+                    airspeed.full_scale_kias = airspeed.full_scale_kias.max(
+                        (airspeed.limits.unwrap().vne / 10.).ceil() as u16 * 10,
+                    );
+                    updated.revision += 1;
+                    atomic_write(&self.path(&updated.profile_uuid)?, &updated.to_json()?)?;
+                    *existing = updated;
+                    result.updated += 1;
+                }
+            }
             let Some(bindings) = &mut profile.bindings else { continue };
             bindings.identifiers.retain(|id| !catalog.profiles.iter().any(|existing| {
                 existing.aircraft.simulator == simulator
@@ -219,6 +238,25 @@ impl Store {
         atomic_write(&path, &saved.to_json()?)?;
         Ok(saved)
     }
+}
+
+fn is_unedited_msfs_scan(existing: &Profile, discovered: &Profile) -> bool {
+    if existing.revision != 1 || existing.aircraft != discovered.aircraft
+        || existing.gauges.airspeed.limits.is_some() || !existing.gauges.airspeed.limits_reference.is_empty()
+    {
+        return false;
+    }
+    let Some(bindings) = existing.bindings.as_ref() else { return false; };
+    let Some(first) = bindings.identifiers.first() else { return false; };
+    let mut stock = crate::aircraft_bindings::msfs_standard();
+    stock.identifiers.clone_from(&bindings.identifiers);
+    let mut gauges = crate::Gauges::default();
+    gauges.airspeed = existing.gauges.airspeed.clone();
+    *bindings == stock && existing.gauges == gauges
+        && existing.name == first.chars().take(100).collect::<String>()
+        && discovered.bindings.as_ref().is_some_and(|found| {
+            bindings.identifiers.iter().all(|id| found.matches(id))
+        })
 }
 pub fn read_profile(path: &Path) -> io::Result<Profile> {
     plain(path)?;

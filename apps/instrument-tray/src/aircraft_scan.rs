@@ -2,10 +2,11 @@
 use aircraft_profiles::{
     aircraft_bindings,
     store::{DiscoveryResult, Store},
-    AirspeedScale, Profile, Simulator,
+    Airspeed, AirspeedLimits, AirspeedScale, Gauges, Profile, Simulator,
 };
 use instrument_core::device::Uuid;
 use std::{
+    collections::BTreeMap,
     env, fs,
     io::{self, Read},
     os::windows::ffi::OsStringExt,
@@ -121,6 +122,8 @@ impl Scan {
             Simulator::Msfs2020 => {
                 let roots = folder.map_or_else(msfs_roots, |p| vec![p]);
                 for root in roots {
+                    let mut models = Vec::new();
+                    let mut base_models = BTreeMap::new();
                     for packages in msfs_package_folders(&root) {
                         for package in directories(&packages) {
                             let Some(package_name) = folder_name(&package) else {
@@ -130,27 +133,42 @@ impl Scan {
                                 let Some(model_name) = folder_name(&model) else {
                                     continue;
                                 };
-                                let Some(config) = read_text(&model.join("aircraft.cfg")) else {
-                                    continue;
-                                };
-                                let airspeed = read_text(&model.join("flight_model.cfg"))
-                                    .as_deref()
-                                    .and_then(msfs_airspeed_scale);
-                                for titles in msfs_titles(&config).chunks(32) {
-                                    let mut p = Profile::new(uuid()?);
-                                    p.name = titles[0].chars().take(100).collect();
-                                    p.aircraft.package = package_name.clone();
-                                    p.aircraft.variant = model_name.clone();
-                                    if let Some(full_scale) = airspeed {
-                                        p.gauges.airspeed.full_scale_kias = full_scale;
-                                        p.gauges.airspeed.scale = AirspeedScale::Linear;
-                                    }
-                                    let mut bindings = aircraft_bindings::msfs_standard();
-                                    bindings.identifiers = titles.to_vec();
-                                    p.bindings = Some(bindings);
-                                    profiles.push(p);
-                                }
+                                base_models
+                                    .entry(model_name.to_ascii_lowercase())
+                                    .and_modify(|path| *path = None)
+                                    .or_insert_with(|| Some(model.clone()));
+                                models.push((model, package_name.clone(), model_name));
                             }
+                        }
+                    }
+                    for (model, package, variant) in models {
+                        let Some(config) = read_text(&model.join("aircraft.cfg")) else {
+                            continue;
+                        };
+                        let base = msfs_base_model(&config)
+                            .and_then(|name| base_models.get(&name))
+                            .and_then(Option::as_ref)
+                            .filter(|base| *base != &model);
+                        let read_cfg = |name| {
+                            read_text(&model.join(name))
+                                .or_else(|| base.and_then(|path| read_text(&path.join(name))))
+                        };
+                        let cockpit = read_cfg("cockpit.cfg");
+                        let flight_model = read_cfg("flight_model.cfg");
+                        let airspeed = msfs_airspeed(
+                            cockpit.as_deref().unwrap_or(""),
+                            flight_model.as_deref().unwrap_or(&config),
+                        );
+                        for titles in msfs_titles(&config).chunks(32) {
+                            let mut p = Profile::new(uuid()?);
+                            p.name = titles[0].chars().take(100).collect();
+                            p.aircraft.package = package.clone();
+                            p.aircraft.variant = variant.clone();
+                            p.gauges.airspeed = airspeed.clone();
+                            let mut bindings = aircraft_bindings::msfs_standard();
+                            bindings.identifiers = titles.to_vec();
+                            p.bindings = Some(bindings);
+                            profiles.push(p);
                         }
                     }
                 }
@@ -165,36 +183,118 @@ impl Scan {
     }
 }
 
-fn msfs_airspeed_scale(config: &str) -> Option<u16> {
-    let mut reference_speeds = false;
-    let mut indicator_max = None;
-    let mut indicated_max = None;
-    for line in config
+fn cfg_entries<'a>(config: &'a str, section: &'a str) -> impl Iterator<Item = (&'a str, &'a str)> {
+    let mut in_section = false;
+    config
         .lines()
         .map(|line| line.split(';').next().unwrap_or("").trim())
-    {
-        if let Some(section) = line
-            .strip_prefix('[')
-            .and_then(|line| line.strip_suffix(']'))
-        {
-            reference_speeds = section.trim().eq_ignore_ascii_case("REFERENCE SPEEDS");
-        } else if let Some((key, value)) = line.split_once('=').filter(|_| reference_speeds) {
+        .filter_map(move |line| {
+            if let Some(name) = line
+                .strip_prefix('[')
+                .and_then(|line| line.strip_suffix(']'))
+            {
+                in_section = name.trim().eq_ignore_ascii_case(section);
+                None
+            } else {
+                line.split_once('=')
+                    .filter(|_| in_section)
+                    .map(|(key, value)| (key.trim(), value.trim()))
+            }
+        })
+}
+
+fn msfs_base_model(config: &str) -> Option<String> {
+    use std::path::Component;
+    let (_, value) = cfg_entries(config, "VARIATION")
+        .find(|(key, _)| key.eq_ignore_ascii_case("base_container"))?;
+    let value = quoted(value).map_or(value, |(path, _)| path);
+    let mut parts = Path::new(value).components();
+    // A livery can reference a sibling in the simulator's virtual aircraft
+    // directory. Resolve that name only among the models already discovered.
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(Component::ParentDir), Some(Component::Normal(name)), None) => {
+            Some(name.to_str()?.to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
+fn cfg_speeds(config: &str, section: &str) -> BTreeMap<String, f32> {
+    cfg_entries(config, section)
+        .filter_map(|(key, value)| {
             let speed = value
-                .trim()
                 .parse::<f32>()
                 .ok()
-                .filter(|value| (40.0..=1000.0).contains(value));
-            match key.trim().to_ascii_lowercase().as_str() {
-                "airspeed_indicator_max" => indicator_max = speed,
-                "max_indicated_speed" => indicated_max = speed,
-                _ => {}
-            }
+                .filter(|value| (0.0..=1000.0).contains(value))?;
+            Some((key.to_ascii_lowercase(), speed))
+        })
+        .collect()
+}
+
+fn msfs_airspeed(cockpit: &str, flight_model: &str) -> Airspeed {
+    let panel = cfg_speeds(cockpit, "AIRSPEED");
+    let model = cfg_speeds(flight_model, "REFERENCE SPEEDS");
+    let published =
+        |values: &BTreeMap<String, f32>, key| values.get(key).copied().filter(|speed| *speed > 0.);
+    let panel_speed = |key| published(&panel, key);
+    let model_speed = |key| published(&model, key);
+    let scale_from = |speed: f32| (speed.max(40.) / 10.).ceil() as u16 * 10;
+    let scale = [
+        panel_speed("max"),
+        model_speed("airspeed_indicator_max"),
+        model_speed("max_indicated_speed"),
+    ]
+    .into_iter()
+    .flatten()
+    .find(|speed| *speed >= 40.);
+    let mut airspeed = Gauges::default().airspeed;
+    if let Some(scale) = scale {
+        airspeed.full_scale_kias = scale_from(scale);
+        airspeed.scale = AirspeedScale::Linear;
+    }
+
+    let panel_limits = (|| {
+        let vno = panel_speed("green_end")?;
+        let vne = panel_speed("yellow_end").or_else(|| panel_speed("red_start"))?;
+        // The round face has contiguous green/yellow bands and one red line.
+        if panel_speed("yellow_start").is_some_and(|speed| (speed - vno).abs() > 0.05)
+            || panel_speed("red_start").is_some_and(|speed| (speed - vne).abs() > 0.05)
+        {
+            return None;
+        }
+        Some(AirspeedLimits {
+            vs0: panel_speed("white_start")?,
+            vs1: panel_speed("green_start")?,
+            vfe: panel_speed("white_end")?,
+            vno,
+            vne,
+        })
+    })();
+    let model_limits = (|| {
+        Some(AirspeedLimits {
+            vs0: model_speed("full_flaps_stall_speed")?,
+            vs1: model_speed("flaps_up_stall_speed")?,
+            vfe: model_speed("max_flaps_extended")?,
+            vno: model_speed("normal_operating_speed")?,
+            vne: model_speed("max_indicated_speed")?,
+        })
+    })();
+    for (limits, reference) in [
+        (panel_limits, "MSFS cockpit.cfg [AIRSPEED]"),
+        (model_limits, "MSFS flight_model.cfg [REFERENCE SPEEDS]"),
+    ] {
+        let Some(limits) = limits else { continue };
+        let candidate = Airspeed {
+            full_scale_kias: scale_from(scale.unwrap_or(limits.vne).max(limits.vne)),
+            scale: AirspeedScale::Linear,
+            limits: Some(limits),
+            limits_reference: reference.into(),
+        };
+        if candidate.validate().is_ok() {
+            return candidate;
         }
     }
-    let speed = indicator_max.or(indicated_max)?;
-    // Firmware supports scale maxima in 10 KIAS increments. These values
-    // describe the display, so they cannot establish V-speed markings.
-    Some((speed / 10.0).ceil() as u16 * 10)
+    airspeed
 }
 
 fn directories(path: &Path) -> Vec<PathBuf> {
@@ -575,15 +675,49 @@ mod tests {
         assert_eq!(original.gauges.airspeed.full_scale_kias, 290);
         assert_eq!(original.gauges.airspeed.scale, AirspeedScale::Linear);
         assert_eq!(original.gauges.airspeed.limits, None);
-        let mut edit = original.clone();
-        edit.name = "My edited profile".into();
-        let edit = store.save(&edit, Some(original)).unwrap();
-        let rescan = store
-            .add_discovered(msfs_scan.discover(Some(msfs), uuid).unwrap())
+        fs::write(
+            model.join("cockpit.cfg"),
+            "[AIRSPEED]\nmax=190\nwhite_start=39\nwhite_end=80\ngreen_start=45\ngreen_end=110\nyellow_start=110\nyellow_end=135\nred_start=135\n",
+        ).unwrap();
+        let result = store
+            .add_discovered(msfs_scan.discover(Some(msfs.clone()), uuid).unwrap())
             .unwrap();
-        assert_eq!((rescan.added, rescan.existing), (0, 1));
+        assert_eq!((result.added, result.updated, result.existing), (0, 1, 1));
+        let upgraded = store
+            .list()
+            .unwrap()
+            .profiles
+            .into_iter()
+            .find(|p| p.profile_uuid == original.profile_uuid)
+            .unwrap();
+        assert_eq!(upgraded.revision, 2);
+        assert_eq!(upgraded.gauges.airspeed.full_scale_kias, 290);
+        assert_eq!(upgraded.gauges.airspeed.limits.unwrap().vne, 135.);
+        let mut edit = upgraded.clone();
+        edit.name = "My edited profile".into();
+        edit.gauges.airspeed.limits = None;
+        edit.gauges.airspeed.limits_reference.clear();
+        let edit = store.save(&edit, Some(&upgraded)).unwrap();
+        let rescan = store
+            .add_discovered(msfs_scan.discover(Some(msfs.clone()), uuid).unwrap())
+            .unwrap();
+        assert_eq!((rescan.added, rescan.updated, rescan.existing), (0, 0, 1));
         store.set_active(&edit).unwrap();
         assert_eq!(store.active().unwrap(), Some(edit));
+        let livery = msfs.join("Community/livery-package/SimObjects/Airplanes/Paint");
+        fs::create_dir_all(&livery).unwrap();
+        fs::write(
+            livery.join("aircraft.cfg"),
+            "[VARIATION]\nbase_container = \"..\\Model\"\n[FLTSIM.0]\ntitle=Third-party livery\n",
+        )
+        .unwrap();
+        let profiles = msfs_scan.discover(Some(msfs), uuid).unwrap();
+        let livery = profiles
+            .iter()
+            .find(|p| p.name == "Third-party livery")
+            .unwrap();
+        assert_eq!(livery.gauges.airspeed.full_scale_kias, 190);
+        assert_eq!(livery.gauges.airspeed.limits.unwrap().vne, 135.);
         drop(store);
         let resolved = root.canonicalize().unwrap();
         assert_eq!(
@@ -596,5 +730,24 @@ mod tests {
             .to_string_lossy()
             .starts_with("rfi-aircraft-scan-"));
         fs::remove_dir_all(resolved).unwrap();
+    }
+
+    #[test]
+    fn uses_complete_simulator_reference_speeds_and_rejects_missing_or_reversed_limits() {
+        let model = "[REFERENCE SPEEDS]\nfull_flaps_stall_speed=40\nflaps_up_stall_speed=45\nmax_flaps_extended=75\nnormal_operating_speed=100\nmax_indicated_speed=123\n";
+        let airspeed = msfs_airspeed("", model);
+        assert_eq!(airspeed.full_scale_kias, 130);
+        assert_eq!(airspeed.limits.unwrap().render().yellow, [100., 123.]);
+        assert!(
+            msfs_airspeed("", &model.replace("max_flaps_extended=75", ""))
+                .limits
+                .is_none()
+        );
+        assert!(msfs_airspeed(
+            "",
+            &model.replace("normal_operating_speed=100", "normal_operating_speed=130")
+        )
+        .limits
+        .is_none());
     }
 }

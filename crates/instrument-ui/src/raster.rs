@@ -394,8 +394,7 @@ impl<'a, T: Target> Canvas<'a, T> {
         bold: bool,
     ) {
         let (color, background) = colors;
-        let cell = size * 40. / 48.;
-        let h = size * 56. / 48.;
+        let (cell, h) = text_cell_size(size);
         let start = x - cell * text.len() as f32 / 2.;
         for (i, ch) in text.bytes().enumerate() {
             if !(32..=90).contains(&ch) {
@@ -457,6 +456,15 @@ impl<'a, T: Target> Canvas<'a, T> {
             }
         }
     }
+}
+
+fn text_cell_size(size: f32) -> (f32, f32) {
+    (size * 40. / 48., size * 56. / 48.)
+}
+
+pub(crate) fn text_cell_bounds(size: f32, text: &str) -> (f32, f32) {
+    let (cell, height) = text_cell_size(size);
+    (cell * text.len() as f32, height)
 }
 
 #[cfg(test)]

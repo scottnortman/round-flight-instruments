@@ -97,6 +97,10 @@ pub enum Operation {
         #[serde(default)]
         offset: f64,
     },
+    FirstValid {
+        primary: usize,
+        fallback: usize,
+    },
     HeadingRate {
         input: usize,
         factor: f64,
@@ -250,6 +254,9 @@ impl Bindings {
                                 && t.digit_steps.is_none_or(|n| (1..=1000).contains(&n))
                         })
                 }
+                Operation::FirstValid { primary, fallback } => {
+                    primary != fallback && input(*primary) && input(*fallback)
+                }
                 Operation::HeadingRate { input: i, factor } => {
                     input(*i) && factor.is_finite() && m.quantity.0 == Quantity::TurnRateDps
                 }
@@ -270,6 +277,7 @@ impl Bindings {
                     vec![*input]
                 }
                 Operation::Sum { terms, .. } => terms.iter().map(|t| t.input).collect(),
+                Operation::FirstValid { primary, fallback } => vec![*primary, *fallback],
                 // Inputs and units were checked by the operation above.
                 Operation::StandardPressureAltitude { .. } => continue,
             };
@@ -361,6 +369,9 @@ impl Bindings {
                     let v = v * factor + offset;
                     wrap.map_or(v, |period| v.rem_euclid(period))
                 }),
+                Operation::FirstValid { primary, fallback } => {
+                    read(*primary).or_else(|| read(*fallback))
+                }
                 Operation::HeadingRate { input, factor } => read(*input).map(|v| v * factor),
                 Operation::StandardPressureAltitude { msl_m, reference_mmhg } => {
                     read(*msl_m).zip(read(*reference_mmhg))
@@ -578,10 +589,22 @@ pub fn dcs_standard(identity: &str) -> Bindings {
     binding
 }
 pub const DCS_DEFAULT_ID: &str = "*";
+pub const F4E: &str = "F-4E-45MC";
 pub const F5_FULL: &str = "F-5E-3";
 pub const F5_FC: &str = "F-5E-3_FC";
 
-pub fn f5() -> Bindings {
+pub fn phantom() -> Bindings {
+    let mut binding = dcs_standard(F4E);
+    let slip = binding.sources.iter_mut().find(|source| {
+        matches!(&source.reader, Reader::DcsExport { name } if name == "slip")
+    }).expect("standard DCS binding includes slip");
+    slip.reader = Reader::DcsArgument { device: 0, argument: 420 };
+    slip.range = Some([-1., 1.]);
+    binding.reference = "Heatblur F-4E pilot slip ball (cockpit argument 420, documented by DCS-BIOS). Remaining readings use standard DCS exports.".into();
+    binding
+}
+
+pub fn legacy_f5() -> Bindings {
     let mut binding = dcs_standard(F5_FULL);
     // The clickable F-5E has an AAU-34/A. Its needle makes one turn
     // per 1,000 feet. The two coarse drums supply the thousands.
@@ -621,8 +644,29 @@ pub fn f5() -> Bindings {
     binding
 }
 
-pub fn dcs_stock() -> [Bindings; 5] {
-    [f15c(), hornet(), f5(), dcs_standard(F5_FC), dcs_standard(DCS_DEFAULT_ID)]
+pub fn f5() -> Bindings {
+    let mut binding = legacy_f5();
+    // The cockpit altimeter already provides altitude. Reuse the unused
+    // geometric altitude slot to stay within the exporter's 16-reader limit.
+    let cockpit = 5;
+    let native = 7;
+    let slip_range = Some([-1., 1.]);
+    binding.sources[cockpit] = Source {
+        reader: Reader::DcsArgument { device: 0, argument: 3 },
+        range: slip_range,
+        exclude_max: false,
+    };
+    binding.sources[native].range = slip_range;
+    binding.mappings.iter_mut()
+        .find(|mapping| mapping.quantity.0 == Quantity::SlipBall)
+        .expect("standard DCS binding includes slip")
+        .operation = Operation::FirstValid { primary: cockpit, fallback: native };
+    binding.reference = "F-5E-3 AAU-34/A cockpit arguments documented by DCS-BIOS. Slip ball argument 3 from DCS-ExportScripts with native slip as fallback. Turn rate from true-heading changes.".into();
+    binding
+}
+
+pub fn dcs_stock() -> [Bindings; 6] {
+    [f15c(), hornet(), f5(), dcs_standard(F5_FC), phantom(), dcs_standard(DCS_DEFAULT_ID)]
 }
 pub fn hornet() -> Bindings {
     serde_json::from_str(include_str!("../profiles/hornet-bindings.json"))
@@ -636,6 +680,23 @@ pub fn msfs_standard() -> Bindings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tiger_ball_prefers_the_cockpit_and_rejects_out_of_range_readings() {
+        let binding = f5();
+        let mut raw = [None; 16];
+        let ball = |raw: &[Option<f64>]| binding.evaluate(raw, 0).measurements
+            .get(Key::primary(Quantity::SlipBall)).unwrap().value;
+        assert_eq!(ball(&raw), Value::Missing);
+        raw[7] = Some(-0.3);
+        assert_eq!(ball(&raw), Value::Valid(-0.3));
+        raw[5] = Some(0.);
+        assert_eq!(ball(&raw), Value::Valid(0.));
+        raw[5] = Some(1.01);
+        assert_eq!(ball(&raw), Value::Valid(-0.3));
+        raw[7] = Some(-1.01);
+        assert_eq!(ball(&raw), Value::Missing);
+    }
 
     #[test]
     fn short_turn_average_smooths_jitter_and_recovers_promptly() {

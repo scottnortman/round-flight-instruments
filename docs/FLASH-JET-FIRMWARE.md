@@ -1,12 +1,10 @@
 # Round Instruments display firmware update
 
-Follow the update instructions in your bundle's START-HERE guide. Test.16
-reuses the test.15 image. Test.17 adds a new image for reference pressure and
-estimated pressure altitude. These updates preserve existing calibration.
+The bundle's START-HERE guide identifies when a firmware update is needed.
+The update preserves existing calibration.
 
-For Waveshare ESP32-S3-Touch-LCD-2.8C SKU 29086, 16 MiB. This is a new local test
-image; the accepted v0.2.0 firmware does not decode the new Mach/MSL quantities.
-Windows setup leaves firmware flashing to the package helper.
+For Waveshare ESP32-S3-Touch-LCD-2.8C SKU 29086, 16 MiB. Windows setup installs
+the tray app. Use the included helper to update the instrument.
 
 Extract the complete test package, including `manifest.json`, `firmware` and
 `scripts`. Close the Round Instruments tray and all serial terminals. Connect
@@ -29,5 +27,5 @@ writes only bootloader, partition table and application, preserving NVS device
 UUID, saved gauge and IMU calibration. Do not erase flash/NVS. CLI remains
 921600/8N1. Restart the tray after the board restarts.
 
-Keep the previous v0.2.0 firmware bundle for rollback. Follow its existing flash
-instructions to restore the accepted image if this test shows a regression.
+Use the previous release's firmware bundle and its flash instructions if you
+need to restore that firmware.

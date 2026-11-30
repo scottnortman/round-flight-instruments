@@ -4,7 +4,7 @@ use crate::raster::{rgb, Canvas, Target};
 use instrument_core::{Field, Quality, Reading};
 
 pub const STALE_MS: u64 = 100;
-// Includes foreground strokes for every advertised source label.
+// Fixed scale and aircraft artwork. Source captions use frame damage tracking.
 pub const FOREGROUND_RUN_CAPACITY: usize = 512;
 pub const PITCH_SCALE: f32 = 4.5;
 const TRANSPARENT: u16 = u16::MAX;
@@ -18,7 +18,6 @@ pub(crate) fn cache_foreground(
     pixels: &mut [u16],
     width: u32,
     height: u32,
-    source: &str,
     runs: &mut [CopyRun],
 ) -> Option<usize> {
     let mut fb = crate::raster::Framebuffer::new(pixels, width, height)?;
@@ -36,7 +35,6 @@ pub(crate) fn cache_foreground(
             }),
             quality: Quality::Valid,
         },
-        source,
         false,
     );
     let (cx, cy, radius) = (disk.cx, disk.cy, disk.radius);
@@ -471,7 +469,11 @@ fn draw_face<T: Target>(target: &mut T, model: Attitude, source_label: &str, com
         horizon(&mut disk, &Pose::new(angles), None, None, &mut || {});
     }
     moving(&mut disk, model, &mut || {}, None);
-    foreground(&mut disk, model, source_label, compact_bank);
+    foreground(&mut disk, model, compact_bank);
+    source_caption(&mut disk, source_label);
+    if let Some(angles) = model.angles {
+        bank_pointer(&mut disk, angles);
+    }
 }
 pub(crate) fn waiting<T: Target>(target: &mut T) {
     let mut disk = Disk::new(target);
@@ -484,7 +486,8 @@ pub(crate) fn waiting<T: Target>(target: &mut T) {
         "WAITING FOR IMU",
         (rgb(255, 185, 87), FACE),
     );
-    captions(&mut disk, "IMU WAIT");
+    attitude_title(&mut disk);
+    source_caption(&mut disk, "IMU WAIT");
 }
 pub(crate) fn incremental(
     pixels: &mut [u16],
@@ -537,7 +540,17 @@ pub(crate) fn incremental(
             offset += run.len as usize;
         }
     } else {
-        foreground(&mut Disk::new(&mut fb), model, snapshot.source_label, false);
+        foreground(&mut Disk::new(&mut fb), model, false);
+    }
+    let mut tracked = crate::damage::Tracked {
+        last_pixel_tile: u16::MAX,
+        target: crate::raster::Framebuffer::new(pixels, width, height).unwrap(),
+        history,
+    };
+    let mut disk = Disk::new(&mut tracked);
+    source_caption(&mut disk, snapshot.source_label);
+    if let Some(angles) = model.angles {
+        bank_pointer(&mut disk, angles);
     }
     history.attitude = model.angles;
 }
@@ -597,22 +610,17 @@ fn moving<T: Target>(
             }
         }
         c.ladder_labels(&labels[..label_count], -angles.roll_deg, MARK, digit_cache);
-        // Fixed scale, pointer TOWARD bank; horizon rotates the other way.
-        let bank = Pose::new(Angles {
-            pitch_deg: 0.,
-            roll_deg: -angles.roll_deg,
-        });
-        c.polygon(
-            &[
-                bank.point(0., -182.),
-                bank.point(-9., -165.),
-                bank.point(9., -165.),
-            ],
-            MARK,
-        );
     }
 }
-fn foreground<T: Target>(disk: &mut Disk<'_, T>, model: Attitude, source_label: &str, compact_bank: bool) {
+fn bank_pointer<T: Target>(disk: &mut Disk<'_, T>, angles: Angles) {
+    // Pointer moves toward bank while the horizon rotates the other way.
+    let bank = Pose::new(Angles { pitch_deg: 0., roll_deg: -angles.roll_deg });
+    Canvas::new(disk).polygon(
+        &[bank.point(0., -182.), bank.point(-9., -165.), bank.point(9., -165.)],
+        MARK,
+    );
+}
+fn foreground<T: Target>(disk: &mut Disk<'_, T>, model: Attitude, compact_bank: bool) {
     if model.angles.is_some() {
         // Phone face's dark bank-scale arc; opaque RGB565 backing for contrast.
         bank_backing(disk);
@@ -683,20 +691,23 @@ fn foreground<T: Target>(disk: &mut Disk<'_, T>, model: Attitude, source_label: 
         // Center the visible ink vertically within the cross's banner.
         c.text_on(240., 243., 22., message, (FAILURE, FACE));
     }
-    if !source_label.is_empty() { captions(disk, source_label); }
+    if !compact_bank { attitude_title(disk); }
 }
-fn captions<T: Target>(disk: &mut Disk<'_, T>, source_label: &str) {
+fn attitude_title<T: Target>(disk: &mut Disk<'_, T>) {
     let mut c = Canvas::new(disk);
     c.rect(207., 362., 66., 34., FACE);
     c.text_on(240., 382., 26., "ATT", (MARK, FACE));
-    c.rect(132., 402., 216., 32., FACE);
-    c.text_on(240., 421., 21., source_label, (rgb(255, 185, 87), FACE));
 }
-/// Update only the opaque caption area. At 480 px, source strings of at most
-/// twelve glyph cells remain wholly inside that existing opaque backing.
-pub(crate) fn refresh_caption(pixels: &mut [u16], source: &str) {
-    let mut fb = crate::raster::Framebuffer::new(pixels, 480, 480).unwrap();
-    captions(&mut Disk::new(&mut fb), source);
+fn source_caption<T: Target>(disk: &mut Disk<'_, T>, source_label: &str) {
+    if source_label.is_empty() {
+        return;
+    }
+    let size = crate::dial::SOURCE_LABEL_SIZE;
+    let (width, height) = crate::raster::text_cell_bounds(size, source_label);
+    let (width, height) = (width + 8., height + 4.);
+    let mut c = Canvas::new(disk);
+    c.rect(240. - width / 2., 421. - height / 2., width, height, FACE);
+    c.text_on(240., 421., size, source_label, (rgb(255, 185, 87), FACE));
 }
 
 #[cfg(test)]
@@ -707,7 +718,7 @@ mod tests {
     fn fixed_face_and_original_digits_fit_the_board_fast_cache() {
         let mut background = std::vec![0; 480 * 480];
         let mut runs = std::vec![CopyRun::default();FOREGROUND_RUN_CAPACITY];
-        let count = cache_foreground(&mut background, 480, 480, "TEST INPUT", &mut runs).unwrap();
+        let count = cache_foreground(&mut background, 480, 480, &mut runs).unwrap();
         let pixels: usize = runs[..count].iter().map(|run| run.len as usize).sum();
         assert!(pixels + crate::raster::DIGIT_CACHE_LEN <= 49152);
         std::println!(
@@ -908,7 +919,7 @@ mod tests {
         for n in 0..120 {
             s.pitch.value = Some(-4. + n as f32 * 0.067);
             s.roll.value = Some(-9. + n as f32 * 0.151);
-            s.source_label = ["SIM INPUT", "TEST INPUT", "IMU BENCH"][(n / 7) % 3];
+            s.source_label = ["SIM INPUT", "DCS", "IMU BENCH"][(n / 7) % 3];
             let mut notifications = 0;
             assert!(renderer.draw_incremental_with_progress(
                 &mut frames[n % 3],

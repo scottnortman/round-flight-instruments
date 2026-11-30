@@ -672,7 +672,7 @@ impl Supervisor {
                 Err(TryRecvError::Disconnected) => Err(io::Error::other("Aircraft scan stopped")),
             };
             self.discovery.scan = None;
-            if result.as_ref().is_ok_and(|found| found.added > 0) {
+            if result.as_ref().is_ok_and(|found| found.added + found.updated > 0) {
                 self.discovery.catalog_revision += 1;
             }
             self.discovery.catalog_status = match result {

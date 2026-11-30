@@ -69,14 +69,11 @@ pub(crate) fn background<T: Target>(target: &mut T) {
             c.text(x, y, 30., text.str(), dial::MARK);
         }
     }
-    c.text(240., 175., 18., "VERTICAL SPEED", dial::MARK);
-    c.text(145., 199., 18., "UP", dial::MARK);
-    c.text(145., 281., 18., "DN", dial::MARK);
-    c.text(240., 305., 19., "100 FT/MIN", dial::MARK);
+    face_labels(&mut c);
 }
 pub(crate) fn draw<T: Target>(target: &mut T, m: Vsi, source: &str) {
     let mut c = Canvas::new(target);
-    c.text(240., 335., 18., source, rgb(255, 191, 70));
+    c.text(240., 335., dial::SOURCE_LABEL_SIZE, source, rgb(255, 191, 70));
     if let Some(angle) = m.needle_deg {
         dial::needle(&mut c, angle);
     } else if m.over_range {
@@ -101,8 +98,15 @@ pub(crate) fn preview_background<T:Target>(target:&mut T,profile:Profile) {
             c.text(x,y,30.,text.str(),dial::MARK);
         }
     }
-    c.text(240.,175.,18.,"VERTICAL SPEED",dial::MARK);c.text(145.,199.,18.,"UP",dial::MARK);
-    c.text(145.,281.,18.,"DN",dial::MARK);c.text(240.,305.,19.,"100 FT/MIN",dial::MARK);
+    face_labels(&mut c);
+}
+
+fn face_labels<T: Target>(c: &mut Canvas<T>) {
+    c.text(240., 175., 18., "VERTICAL SPEED", dial::MARK);
+    // Flank the zero tick and keep the labels beyond the needle tip.
+    c.text(38., 224., 18., "UP", dial::MARK);
+    c.text(38., 256., 18., "DN", dial::MARK);
+    c.text(240., 305., 19., "100 FT/MIN", dial::MARK);
 }
 #[cfg(test)]
 mod tests {

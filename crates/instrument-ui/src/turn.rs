@@ -105,7 +105,7 @@ pub(crate) fn background<T: Target>(target: &mut T) {
 }
 pub(crate) fn draw<T: Target>(target: &mut T, m: Turn, source: &str) {
     let mut c = Canvas::new(target);
-    c.text(240., 136., 20., source, rgb(255, 191, 70));
+    c.text(240., 136., crate::dial::SOURCE_LABEL_SIZE, source, rgb(255, 191, 70));
     if let Some(angle) = m.aircraft_deg {
         let a = angle * core::f32::consts::PI / 180.;
         let (s, co) = (libm::sinf(a), libm::cosf(a));
@@ -157,6 +157,9 @@ pub(crate) fn draw<T: Target>(target: &mut T, m: Turn, source: &str) {
             RED,
         );
     }
+    for x in [222., 258.] {
+        c.stroke((x, 350.), (x, 388.), 4., FACE);
+    }
     if let Some((x, y)) = m.ball {
         c.circle(x, y, 13., rgb(2, 4, 5));
         for (r, color) in [
@@ -168,10 +171,6 @@ pub(crate) fn draw<T: Target>(target: &mut T, m: Turn, source: &str) {
         }
     } else {
         c.text(240., 373., 18., "BALL DATA", rgb(134, 35, 43));
-    }
-    // Center reference bars remain in front of the ball, as in the phone face.
-    for x in [222., 258.] {
-        c.stroke((x, 350.), (x, 388.), 4., FACE);
     }
 }
 

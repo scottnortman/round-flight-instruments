@@ -52,8 +52,9 @@ pub fn relative_bearing(bearing: f32, heading: f32) -> f32 {
 pub(crate) fn background<T: Target>(target: &mut T) {
     let mut c = Canvas::new(target);
     c.circle(240., 240., 228., dial::FACE);
-    // Fixed airplane overlays the rotating card; convex pieces retain the
-    // phone reference's concave silhouette without a general path engine.
+    c.text(240., 137., 18., "HEADING", rgb(175, 185, 192));
+    c.text(240., 365., 14., "MAGNETIC", rgb(175, 185, 192));
+    // The fixed airplane lies inside the rotating compass markings.
     let plane = rgb(255, 202, 100);
     for shape in [
         &[
@@ -72,13 +73,10 @@ pub(crate) fn background<T: Target>(target: &mut T) {
     ] {
         c.polygon(shape, plane);
     }
-
-    c.polygon(&[(232., 20.), (248., 20.), (240., 36.)], dial::MARK);
-    c.text(240., 137., 18., "HEADING", rgb(175, 185, 192));
-    c.text(240., 365., 14., "MAGNETIC", rgb(175, 185, 192));
 }
 pub(crate) fn draw<T: Target>(target: &mut T, m: Heading, source: &str) {
     let mut c = Canvas::new(target);
+    c.text(240., 343., dial::SOURCE_LABEL_SIZE, source, rgb(255, 191, 70));
     if let Some(h) = m.magnetic_deg {
         let radians = h * core::f32::consts::PI / 180.;
         let (hs, hc) = (libm::sinf(radians), libm::cosf(radians));
@@ -132,7 +130,7 @@ pub(crate) fn draw<T: Target>(target: &mut T, m: Heading, source: &str) {
     } else {
         dial::invalid(&mut c, "HDG", m.quality);
     }
-    c.text(240., 343., 18., source, rgb(255, 191, 70));
+    c.polygon(&[(232., 20.), (248., 20.), (240., 36.)], dial::MARK);
 }
 #[cfg(test)]
 mod tests {

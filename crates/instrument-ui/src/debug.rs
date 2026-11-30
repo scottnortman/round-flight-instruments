@@ -54,7 +54,7 @@ pub fn draw<T: Target>(target: &mut T, s: Snapshot) {
     let mut c = Canvas::new(target);
     let mut source = Text::new();
     let _ = write!(source, "{}", s.source_label);
-    c.text(240., 87., 15., source.str(), AMBER);
+    c.text(240., 87., 12., source.str(), AMBER);
     for (n, (label, reading)) in rows(s).into_iter().enumerate() {
         let y = 132. + n as f32 * 24.;
         let (state, color) = match reading.quality {

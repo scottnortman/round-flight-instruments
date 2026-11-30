@@ -30,7 +30,7 @@ class DcsConnector(unittest.TestCase):
                            'turn': {'standard_rate_deg_per_sec': 3},
                            'vertical_speed': {'full_scale_fpm': 6000}}}
 
-    def run_stream(self, stale=False, hornet=False, profile=False, eagle=False, pressure=False, tiger=None):
+    def run_stream(self, stale=False, hornet=False, profile=False, eagle=False, pressure=False, tiger=None, phantom=False):
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as reserve:
             reserve.bind(('127.0.0.1', 0))
             port = reserve.getsockname()[1]
@@ -56,8 +56,15 @@ class DcsConnector(unittest.TestCase):
                     if tiger:
                         aircraft = tiger.encode().hex()
                         heading = math.radians((359.9 + seq*.06) % 360)
-                        extension = '0.1 0.699999988 0.345 0.3 0 0.699999988 0.2' if tiger == 'F-5E-3' else '735'
-                        packet = f'RFI_DCS4 1234 {seq} {wall} {seq*20} {aircraft} running {plans[aircraft]} 0.1 -0.2 231.5 -0.1 5.08 3048 .85 -.3 {heading} {extension}'
+                        if tiger == 'F-5E-3':
+                            instruments = f'-.35 .85 - {heading} 0.1 0.699999988 0.345 0.3 0 0.699999988 0.2'
+                        else:
+                            instruments = f'3048 .85 -.3 {heading} 735'
+                        packet = f'RFI_DCS4 1234 {seq} {wall} {seq*20} {aircraft} running {plans[aircraft]} 0.1 -0.2 231.5 -0.1 5.08 {instruments}'
+                    if phantom:
+                        aircraft = 'F-4E-45MC'.encode().hex()
+                        heading = math.radians((359.9 + seq*.06) % 360)
+                        packet = f'RFI_DCS4 1234 {seq} {wall} {seq*20} {aircraft} running {plans[aircraft]} 0.1 -0.2 231.5 -0.1 5.08 3048 .85 -.35 {heading} 735'
                     udp.sendto(packet.encode(), ('127.0.0.1', port))
                     stop.wait(.02)
 
@@ -66,7 +73,7 @@ class DcsConnector(unittest.TestCase):
         try:
             with tempfile.TemporaryDirectory(prefix='rfi-dcs-test-') as tmp:
                 extra = []
-                if tiger:
+                if tiger or phantom:
                     extra = ['--profiles', str(Path(tmp) / 'empty-profiles')]
                 if profile:
                     path = Path(tmp)/'profile.json'
@@ -168,6 +175,18 @@ class DcsConnector(unittest.TestCase):
         self.assertTrue(any('telemetry_ready' in r for r in records))
         self.assertFalse(any('control_request' in r for r in records))
 
+    def test_phantom_ball_and_turn_rate_reach_the_receiver_together(self):
+        _, records = self.run_stream(phantom=True)
+        running = [r['frame'].split() for r in records
+                   if 'frame' in r and r['frame'].split()[4] == 'running']
+        rows = [{int(v.split(':')[0]): v.split(':')[3] for v in f[5:-1]} for f in running]
+        self.assertGreater(len(rows), 10)
+        self.assertTrue(all(float(row[10]) == -.35 for row in rows))
+        rates = [float(row[9]) for row in rows if row.get(9, '-') not in ('-', '!')]
+        self.assertGreater(len(rates), 8)
+        self.assertTrue(all(abs(rate - 3) < .001 for rate in rates))
+        self.assertFalse(any('control_request' in r for r in records))
+
     def test_both_f5_editions_configure_from_live_identity_with_no_saved_profile(self):
         for aircraft in ('F-5E-3', 'F-5E-3_FC'):
             with self.subTest(aircraft=aircraft):
@@ -176,7 +195,8 @@ class DcsConnector(unittest.TestCase):
                 running = [f for f in frames if f[4] == 'running']
                 self.assertGreater(len(running), 10)
                 rows = [{int(v.split(':')[0]): v.split(':')[3] for v in f[5:-1]} for f in running]
-                self.assertTrue(all(float(row[10]) == -.3 for row in rows))
+                slip = -.35 if aircraft == 'F-5E-3' else -.3
+                self.assertTrue(all(float(row[10]) == slip for row in rows))
                 rates = [float(row[9]) for row in rows if row.get(9, '-') not in ('-', '!')]
                 self.assertGreater(len(rates), 8)
                 self.assertTrue(all(abs(rate - 3) < .001 for rate in rates))

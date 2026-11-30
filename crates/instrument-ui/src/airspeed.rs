@@ -224,9 +224,12 @@ pub(crate) fn background<T: Target>(target: &mut T, demo_limits: bool) {
         rgb(175, 185, 192),
     );
 }
-pub(crate) fn draw<T: Target>(target: &mut T, m: Airspeed, source: &str) {
+pub(crate) fn draw<T: Target>(target: &mut T, m: Airspeed, source: &str, mach: Option<Reading>) {
+    if !m.over_range {
+        draw_mach(target, mach);
+    }
     let mut c = Canvas::new(target);
-    c.text(240., 335., 18., source, rgb(255, 191, 70));
+    c.text(240., 335., crate::dial::SOURCE_LABEL_SIZE, source, rgb(255, 191, 70));
     if let Some(angle) = m.needle_deg {
         let a = angle * core::f32::consts::PI / 180.;
         let (s, co) = (libm::sinf(a), libm::cosf(a));
@@ -280,7 +283,7 @@ pub fn mach_value(reading: Reading) -> Option<f32> {
         && reading.age_ms.is_some_and(|age| age < 500)
         && Quantity::MachNumber.accepts(*v as f64))
 }
-pub(crate) fn draw_mach<T: Target>(target: &mut T, reading: Option<Reading>) {
+fn draw_mach<T: Target>(target: &mut T, reading: Option<Reading>) {
     let Some(reading) = reading else { return; };
     let mut text = crate::render::Text::new();
     let color = if let Some(mach) = mach_value(reading) {
