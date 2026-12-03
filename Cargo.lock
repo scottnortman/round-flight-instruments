@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "instrument-connector"
-version = "0.3.1-test.25"
+version = "0.3.1-test.26"
 dependencies = [
  "aircraft-profiles",
  "connector-runtime",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "instrument-tray"
-version = "0.3.1-test.25"
+version = "0.3.1-test.26"
 dependencies = [
  "aircraft-profiles",
  "instrument-core",

@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.3.1-test.26] - 2026-11-29 (local test build)
+
+- Drive up to 16 USB gauges from one MSFS or DCS connection. Each gauge
+  keeps its selected instrument, receives the active aircraft profile
+  and can reconnect independently.
+- Show live gauge counts, instrument faces and profile confirmation.
+  Keep single-gauge selection available under Settings.
+- Serialize MSFS barometer writeback across the panel. Reuse the
+  Test.25 VSI centerline firmware.
+
 ## [0.3.1-test.25] - 2026-11-29 (local test build)
 
 - Read the full-fidelity F-5E Tiger II cockpit slip ball and use DCS native

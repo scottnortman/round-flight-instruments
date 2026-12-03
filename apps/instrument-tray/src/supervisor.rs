@@ -43,6 +43,9 @@ pub struct Settings {
     pub detect_simulator: bool,
     #[serde(default)]
     pub dcs_saved_games: Option<PathBuf>,
+    /// Advanced override. Existing single-gauge enrollments remain available.
+    #[serde(default)]
+    pub single_gauge: bool,
 }
 fn bundled_default() -> bool { true }
 impl Default for Settings {
@@ -56,6 +59,7 @@ impl Default for Settings {
             source: Source::default(),
             detect_simulator: true,
             dcs_saved_games: None,
+            single_gauge: false,
         }
     }
 }
@@ -72,6 +76,50 @@ struct TelemetryStatus {
     state: FlightState,
     aircraft: Option<String>,
     at: Instant,
+    panel: Option<PanelStatus>,
+}
+
+struct PanelStatus {
+    detected: usize,
+    live: u64,
+    connected: u64,
+    confirmed: u64,
+    standard: u64,
+    profile: Option<String>,
+}
+
+impl PanelStatus {
+    fn from_json(value: &serde_json::Value) -> Option<Self> {
+        Some(Self {
+            detected: value["gauges"].as_array()?.len(),
+            live: value["live_gauges"].as_u64()?,
+            connected: value["connected_gauges"].as_u64()?,
+            confirmed: value["confirmed_gauges"].as_u64()?,
+            standard: value["standard_gauges"].as_u64()?,
+            profile: value["active_profile"]["name"].as_str().map(str::to_owned),
+        })
+    }
+
+    fn gauge_summary(&self) -> String {
+        if self.live > 0 {
+            format!("{} of {} live", self.live, self.detected)
+        } else {
+            format!("{} of {} connected", self.connected, self.detected)
+        }
+    }
+
+    fn profile_summary(&self, has_aircraft: bool) -> String {
+        if let Some(name) = &self.profile {
+            return format!("{name} · {}/{} confirmed", self.confirmed, self.detected);
+        }
+        if self.standard > 0 {
+            "Standard gauges".into()
+        } else if has_aircraft {
+            "Waiting for confirmation".into()
+        } else {
+            "Waiting for aircraft".into()
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,7 +139,7 @@ impl TelemetryStatus {
         let aircraft = value["aircraft"].as_str()
             .filter(|id| !id.trim().is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control))
             .map(str::to_owned);
-        Self { state, aircraft, at: Instant::now() }
+        Self { state, aircraft, at: Instant::now(), panel: PanelStatus::from_json(value) }
     }
 }
 
@@ -109,7 +157,7 @@ pub(crate) struct Overview {
     pub hint: &'static str,
     pub simulator: &'static str,
     pub aircraft: Option<String>,
-    pub gauge: &'static str,
+    pub gauge: String,
     pub profile: String,
     pub action: Option<SetupAction>,
 }
@@ -159,8 +207,8 @@ fn simulator_identity(line: &str) -> Option<String> {
     };
     Some(format!("{} {} (SimConnect {})",name,version("application_version")?,version("simconnect_version")?))
 }
-fn connector_status(v: &serde_json::Value, source: Source) -> String {
-    let screen = match v["instrument"].as_str() {
+fn gauge_name(instrument: Option<&str>) -> &'static str {
+    match instrument {
         Some("altimeter") => "Altimeter",
         Some("attitude") => "Attitude",
         Some("airspeed") => "Airspeed",
@@ -170,18 +218,38 @@ fn connector_status(v: &serde_json::Value, source: Source) -> String {
         Some("consolidated") => "Combined flight panel",
         Some("debug") => "Telemetry debug",
         _ => "Not reported",
-    };
+    }
+}
+fn connector_status(v: &serde_json::Value, source: Source) -> String {
+    let screen = gauge_name(v["instrument"].as_str());
     let state = match v["state"].as_str().unwrap_or("unknown") {
         "waiting_for_export" if source == Source::Dcs => "Waiting for DCS export or a running cockpit",
         "running" => "Receiving live simulator data",
         "paused" => "Simulator paused; live readings unavailable",
+        "waiting" => "Waiting for live readings",
         other => other,
     };
     let jet = if source == Source::Dcs && v["jet_data"].as_bool() == Some(false) {
         "\r\nMach/MSL: board firmware update needed. Other supported gauges remain available."
     } else { "" };
-    format!("{} data stream: {}\r\nAircraft identity: {}\r\nDevice screen: {}\r\nReceived frames: {}{}",
-        source.name(),state,v["aircraft"].as_str().unwrap_or("Waiting for aircraft identity"),screen,v["frames"],jet)
+    let aircraft = v["aircraft"].as_str().unwrap_or("Waiting for aircraft identity");
+    if let (Some(panel), Some(gauges)) = (PanelStatus::from_json(v), v["gauges"].as_array()) {
+        let mut details = format!("{} data stream: {state}\r\nAircraft identity: {aircraft}\r\nGauges: {}",
+                                  source.name(), panel.gauge_summary());
+        for gauge in gauges {
+            details.push_str(&format!("\r\n{} · {} · {} · profile {}",
+                gauge["port"].as_str().unwrap_or("USB"),
+                gauge_name(gauge["instrument"].as_str()),
+                gauge["state"].as_str().unwrap_or("unknown"),
+                gauge["profile"].as_str().unwrap_or("waiting")));
+        }
+        if let Some(ignored) = v["ignored_gauges"].as_u64().filter(|n| *n > 0) {
+            details.push_str(&format!("\r\n{ignored} additional gauges beyond the panel limit."));
+        }
+        return details;
+    }
+    format!("{} data stream: {state}\r\nAircraft identity: {aircraft}\r\nDevice screen: {screen}\r\nReceived frames: {}{jet}",
+        source.name(), v["frames"])
 }
 pub struct Supervisor {
     pub root: PathBuf,
@@ -213,17 +281,7 @@ struct SetupDiscovery {
     dcs_status: String,
     dcs_needs_folder: bool,
     dcs_needs_restart: bool,
-    multiple_gauges: bool,
     catalog_revision: u64,
-    pending_device: Option<String>,
-    device_probe: Option<DeviceProbe>,
-}
-
-struct DeviceProbe {
-    child: Child,
-    port: String,
-    serial: String,
-    deadline: Instant,
 }
 
 impl Default for SetupDiscovery {
@@ -239,10 +297,7 @@ impl Default for SetupDiscovery {
             dcs_status: "Finding DCS Saved Games".into(),
             dcs_needs_folder: false,
             dcs_needs_restart: false,
-            multiple_gauges: false,
             catalog_revision: 0,
-            pending_device: None,
-            device_probe: None,
         }
     }
 }
@@ -341,7 +396,8 @@ impl Supervisor {
         let profile = m.profile.as_deref().unwrap_or("Waiting for aircraft");
         let controls = if dcs { "Read-only (DCS controls are not enabled)" }
             else if self.settings.writeback { "Active gauge actions permitted" } else { "Read-only" };
-        let device = if self.root.join("device.json").is_file() { "Enrolled by USB identity" }
+        let device = if !self.settings.single_gauge { "Automatic USB panel" }
+            else if self.root.join("device.json").is_file() { "Single gauge enrolled by USB identity" }
             else { "Waiting for a gauge" };
         format!(
             "Round Instruments {}\r\nSimulator: {simulator}\r\nConnection: {connection}\r\nDevice: {device}\r\n\r\n{}\r\n\r\nGauge profile: {profile}\r\nAircraft list: {}\r\nControls: {controls}\r\n{source_details}\r\nTurn DEMO off for live readings.",
@@ -358,6 +414,7 @@ impl Supervisor {
         let dcs = self.settings.source == Source::Dcs;
         let enrolled = self.root.join("device.json").is_file();
         let state = telemetry.map(|status| status.state);
+        let panel = telemetry.and_then(|status| status.panel.as_ref());
         let aircraft = telemetry.and_then(|status| status.aircraft.clone());
         let confirmed = message.confirmed_profile.as_ref().filter(|(_, identity)| {
             telemetry.is_some() && identity.as_ref().is_none_or(|id| aircraft.as_ref() == Some(id))
@@ -368,12 +425,8 @@ impl Supervisor {
             ("Gauges live", "", None)
         } else if state == Some(FlightState::Paused) {
             ("Simulator paused", "Resume the flight to get live readings.", None)
-        } else if !enrolled && self.discovery.multiple_gauges {
-            ("Choose a gauge", "More than one compatible USB port is available.", Some(SetupAction::ChooseGauge))
-        } else if self.discovery.device_probe.is_some() || self.discovery.pending_device.is_some() {
-            ("Checking the gauge", "", None)
-        } else if !enrolled {
-            ("Connect your gauge", "Plug in the gauge’s UART USB cable.", None)
+        } else if self.settings.single_gauge && !enrolled {
+            ("Choose a gauge", "Use automatic USB discovery or select one gauge.", Some(SetupAction::ChooseGauge))
         } else if self.dcs_install.is_some() && (dcs || simulator_idle) {
             ("Setting up DCS", "Open DCS once export setup is ready.", None)
         } else if (dcs || simulator_idle) && self.discovery.dcs_needs_folder {
@@ -384,12 +437,16 @@ impl Supervisor {
             ("Ready for a simulator", "Start DCS World or MSFS 2020 and enter a cockpit.", None)
         } else if !dcs && self.settings.dll.as_ref().is_none_or(|path| !path.is_file()) {
             ("MSFS setup needs SimConnect", "Choose SimConnect.dll from your MSFS installation or SDK.", Some(SetupAction::ChooseRuntime))
+        } else if panel.is_some_and(|panel| panel.detected == 0) {
+            ("Connect your gauges", "Plug the UART USB cables into your powered hub.", None)
         } else if telemetry.is_some() {
             ("Waiting for a flight", "Enter a cockpit with the simulation running.", None)
         } else {
             ("Waiting for a connection", "Check that the simulator and gauge are ready.", None)
         };
-        let profile = if let Some((name, _)) = confirmed {
+        let profile = if let Some(panel) = panel {
+            panel.profile_summary(aircraft.is_some())
+        } else if let Some((name, _)) = confirmed {
             format!("{name} · Confirmed")
         } else if telemetry.is_some() && (message.profile.as_deref().is_some_and(|profile| profile.starts_with("Default gauges"))
             || (!self.automatic_profiles && self.active_profile.is_none()))
@@ -405,7 +462,17 @@ impl Supervisor {
             hint,
             simulator: if simulator_idle { "Automatic" } else { self.settings.source.name() },
             aircraft,
-            gauge: if telemetry.is_some() { "Connected" } else if enrolled { "Remembered" } else { "Waiting for USB" },
+            gauge: if let Some(panel) = panel {
+                panel.gauge_summary()
+            } else if !self.settings.single_gauge && telemetry.is_none() {
+                "Automatic USB discovery".into()
+            } else if telemetry.is_some() {
+                "Connected".into()
+            } else if enrolled {
+                "Remembered".into()
+            } else {
+                "Waiting for USB".into()
+            },
             profile,
             action,
         }
@@ -554,12 +621,7 @@ impl Supervisor {
             })
             .collect())
     }
-    pub fn select_device(&mut self, serial: &str) {
-        self.discovery.pending_device = Some(serial.to_owned());
-        self.discovery.multiple_gauges = false;
-        self.restart();
-    }
-    fn enroll(&mut self, serial: &str) -> io::Result<()> {
+    pub fn select_device(&mut self, serial: &str) -> io::Result<()> {
         if Self::devices()?.iter().filter(|(_, id)| id == serial).count() != 1 {
             return Err(io::Error::other("Device unavailable or ambiguous"));
         }
@@ -567,55 +629,15 @@ impl Supervisor {
         let temp = self.root.join("device.tmp");
         fs::write(&temp, serde_json::to_vec_pretty(&config)?)?;
         fs::rename(temp, self.root.join("device.json"))?;
-        self.retry = Instant::now();
-        self.note("Device selected. Waiting for simulator.");
+        self.settings.single_gauge = true;
+        self.restart();
+        self.save()?;
         Ok(())
     }
-    fn probe_device(&mut self, port: &str, serial: &str) -> io::Result<()> {
-        let child = Command::new(self.bin.join("instrument-connector.exe"))
-            .args(["probe", "--port", port, "--usb-serial", serial])
-            .creation_flags(0x08000000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        self.discovery.device_probe = Some(DeviceProbe {
-            child,
-            port: port.to_owned(),
-            serial: serial.to_owned(),
-            deadline: Instant::now() + Duration::from_secs(5),
-        });
-        self.note("Checking the connected gauge");
-        Ok(())
-    }
-    fn finish_device_probe(&mut self) -> bool {
-        let Some(probe) = &mut self.discovery.device_probe else { return true; };
-        let result = match probe.child.try_wait() {
-            Ok(None) if Instant::now() < probe.deadline => return false,
-            Ok(Some(exit)) => exit.success(),
-            _ => {
-                let _ = probe.child.kill();
-                let _ = probe.child.wait();
-                false
-            }
-        };
-        let DeviceProbe { port, serial, .. } = self.discovery.device_probe.take().unwrap();
-        if self.discovery.pending_device.is_some() || !self.settings.connect
-            || self.root.join("device.json").exists()
-        {
-            return true;
-        }
-        let still_unique = Self::devices().is_ok_and(|devices| devices.as_slice() == [(port, serial.clone())]);
-        if result && still_unique {
-            if let Err(error) = self.enroll(&serial) {
-                self.note(format!("Could not save the detected gauge: {error}"));
-                self.retry = Instant::now() + Duration::from_secs(5);
-            }
-        } else {
-            self.note("No compatible gauge confirmed. Check the UART cable or choose Settings → Gauge.");
-            self.retry = Instant::now() + Duration::from_secs(5);
-        }
-        true
+    pub fn select_all_gauges(&mut self) -> io::Result<()> {
+        self.settings.single_gauge = false;
+        self.restart();
+        self.save()
     }
     pub fn restart(&mut self) {
         self.stop();
@@ -799,41 +821,14 @@ impl Supervisor {
                 }
             }
         }
-        if !self.finish_device_probe() {
-            return;
-        }
-        if let Some(serial) = self.discovery.pending_device.take() {
-            if let Err(error) = self.enroll(&serial) {
-                self.note(format!("Could not select the gauge: {error}"));
-                self.retry = Instant::now() + Duration::from_secs(5);
-            }
-        }
         if self.profile_blocked || !self.settings.connect || Instant::now() < self.retry
             || (self.settings.source == Source::Dcs && self.dcs_install.is_some())
         {
             return;
         }
-        if !self.root.join("device.json").is_file() {
-            self.discovery.multiple_gauges = false;
-            let waiting = match Self::devices() {
-                Ok(devices) => match devices.as_slice() {
-                    [(port, serial)] => match self.probe_device(port, serial) {
-                        Ok(()) => return,
-                        Err(error) => Some(format!("Gauge setup: {error}")),
-                    },
-                    [] => Some("Connect the gauge's UART USB cable.".into()),
-                    _ => {
-                        self.discovery.multiple_gauges = true;
-                        Some("Multiple gauges found. Choose one under Settings → Gauge.".into())
-                    },
-                },
-                Err(error) => Some(format!("Could not find the gauge: {error}")),
-            };
-            if let Some(message) = waiting {
-                self.note(message);
-                self.retry = Instant::now() + Duration::from_secs(5);
-                return;
-            }
+        if self.settings.single_gauge && !self.root.join("device.json").is_file() {
+            self.note("Choose a gauge under Settings or use all connected gauges.");
+            return;
         }
         if self.settings.detect_simulator && self.discovery.simulator_running == Some(false) {
             self.note("Start DCS World or MSFS 2020. The gauges will follow the aircraft in flight.");
@@ -857,9 +852,13 @@ impl Supervisor {
             self.retry = Instant::now() + Duration::from_secs(8);
             return;
         }
-        cmd.args(["run", "--sixpack", "--app-status", "--config"])
-            .arg(self.root.join("device.json"))
-            .arg("--log-dir")
+        cmd.args(["run", "--sixpack", "--app-status"]);
+        if self.settings.single_gauge {
+            cmd.arg("--config").arg(self.root.join("device.json"));
+        } else {
+            cmd.arg("--panel");
+        }
+        cmd.arg("--log-dir")
             .arg(self.root.join("logs"))
             .arg("--stop-file")
             .arg(stop)
@@ -888,7 +887,7 @@ impl Supervisor {
                         m.profile = Some("Waiting for board profile confirmation".into());
                     }
                 }
-                self.note(format!("Connecting to {} and the enrolled device...",self.settings.source.name()));
+                self.note(format!("Connecting to {} and checking USB gauges...",self.settings.source.name()));
                 self.capture(child.stdout.take().unwrap());
                 self.capture(child.stderr.take().unwrap());
                 self.child = Some(child);
@@ -954,7 +953,11 @@ impl Supervisor {
                     match serde_json::from_str::<serde_json::Value>(json) {
                         Ok(v) => {
                             if let Ok(mut m) = message.lock() {
-                                m.telemetry = Some(TelemetryStatus::from_json(&v));
+                                let status = TelemetryStatus::from_json(&v);
+                                if let Some(panel) = &status.panel {
+                                    m.profile = Some(panel.profile_summary(status.aircraft.is_some()));
+                                }
+                                m.telemetry = Some(status);
                             }
                             connector_status(&v, source)
                         }
@@ -1023,10 +1026,6 @@ impl Supervisor {
     }
     pub fn wait_stopped(&mut self) {
         self.settings.connect = false;
-        if let Some(mut probe) = self.discovery.device_probe.take() {
-            let _ = probe.child.kill();
-            let _ = probe.child.wait();
-        }
         self.stop();
         while self.running() {
             self.tick();
@@ -1093,7 +1092,7 @@ mod tests {
         let mut s = isolated("overview");
         assert_eq!(s.overview().heading, "Connection paused");
         s.settings.connect = true;
-        s.discovery.multiple_gauges = true;
+        s.settings.single_gauge = true;
         assert!(s.overview().action == Some(SetupAction::ChooseGauge));
         fs::write(s.root.join("device.json"), b"{}").unwrap();
         s.settings.source = Source::Dcs;
@@ -1188,11 +1187,32 @@ mod tests {
     fn settings_default_to_auto_sync_with_explicit_active_controls() {
         let s = Settings::default();
         assert!(s.connect && s.writeback);
+        assert!(!s.single_gauge);
         assert_eq!(s.version, 1);
         assert!(serde_json::from_str::<Settings>(
             r#"{"version":1,"dll":null,"connect":true,"writeback":true,"unknown":1}"#
         )
         .is_err());
+    }
+
+    #[test]
+    fn panel_status_reports_each_face_and_partial_confirmation() {
+        let data = serde_json::json!({
+            "state":"running","aircraft":"F-5E-3","live_gauges":1,
+            "connected_gauges":1,"confirmed_gauges":1,"standard_gauges":0,
+            "active_profile":{"name":"Tiger II"},
+            "gauges":[
+                {"port":"COM5","instrument":"altimeter","state":"running","profile":"confirmed"},
+                {"port":"COM6","instrument":"vsi","state":"reconnecting","profile":"waiting"},
+            ],
+        });
+        let status = TelemetryStatus::from_json(&data);
+        let panel = status.panel.unwrap();
+        assert_eq!(panel.gauge_summary(), "1 of 2 live");
+        assert_eq!(panel.profile_summary(true), "Tiger II · 1/2 confirmed");
+        let details = connector_status(&data, Source::Dcs);
+        assert!(details.contains("COM5 · Altimeter · running · profile confirmed"));
+        assert!(details.contains("COM6 · Vertical speed · reconnecting · profile waiting"));
     }
     #[test]
     fn exited_child_is_retried_and_pause_stops_restarts() {

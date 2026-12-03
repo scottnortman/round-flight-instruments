@@ -21,7 +21,7 @@ pub struct Options {
     pub hardware: bool,
     pub duration: Option<u64>,
 }
-fn stopped(stop: &AtomicBool, start: Instant, duration: Option<u64>) -> bool {
+pub(crate) fn stopped(stop: &AtomicBool, start: Instant, duration: Option<u64>) -> bool {
     stop.load(Ordering::Acquire)
         || duration.is_some_and(|s| start.elapsed() >= Duration::from_secs(s))
 }

@@ -32,6 +32,7 @@ impl DeviceLink for Box<dyn DeviceLink> {
 pub trait Clock {
     fn now_ms(&self) -> u64;
 }
+#[derive(Clone)]
 pub struct MonotonicClock(Instant);
 impl Default for MonotonicClock {
     fn default() -> Self {

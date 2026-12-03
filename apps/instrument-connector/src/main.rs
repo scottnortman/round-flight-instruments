@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 mod config;
 mod logging;
+mod panel;
+mod panel_source;
 mod profiles;
 #[cfg(all(windows, feature = "msfs"))]
 mod msfs_worker;
@@ -29,6 +31,8 @@ const HELP: &str = r#"Round Instruments native connector (development milestone)
   instrument-connector run --desktop PATH_TO_DESKTOP_CLI --synthetic 5
   instrument-connector run --desktop PATH_TO_DESKTOP_CLI --replay FILE
   instrument-connector run --config device.json --dcs 127.0.0.1:7790 --sixpack
+  instrument-connector run --panel --sixpack --dcs 127.0.0.1:7790
+  instrument-connector run --panel --sixpack --msfs --dll PATH [--writeback]
   instrument-connector run --desktop PATH_TO_DESKTOP_CLI --switch-demo
   instrument-connector validate-profile --gauge-profile FILE
 Run options: --profiles DIR (automatic matching), --gauge-profile FILE (manual,
@@ -70,7 +74,7 @@ fn options(args: &[String]) -> io::Result<BTreeMap<String, String>> {
     while let Some(key) = it.next() {
         let val = match key.as_str() {
             "--msfs" | "--writeback" | "--diagnostics" | "--frame-timing" | "--switch-demo"
-            | "--sixpack" | "--app-status" => String::new(),
+            | "--sixpack" | "--panel" | "--app-status" => String::new(),
             "--port" | "--usb-serial" | "--config" | "--dll" | "--desktop" | "--synthetic" | "--replay"
             | "--gauge-profile" | "--profiles" | "--dcs-saved-games" | "--log-dir" | "--duration" | "--stop-file" | "--synthetic-age-ms" | "--dcs" => it
                 .next()
@@ -149,20 +153,22 @@ fn run() -> io::Result<()> {
     if opts.contains_key("--dcs") && !opts.contains_key("--sixpack") {
         return Err(io::Error::other("DCS requires --sixpack"));
     }
-    let hardware = opts.contains_key("--config");
+    let panel = opts.contains_key("--panel");
+    let hardware = opts.contains_key("--config") || panel;
     if ["--msfs", "--synthetic", "--replay", "--switch-demo", "--dcs"]
         .iter()
         .filter(|k| opts.contains_key(**k))
         .count()
         != 1
         || hardware == opts.contains_key("--desktop")
+        || (panel && (!opts.contains_key("--sixpack") || opts.contains_key("--config") || opts.contains_key("--switch-demo")))
         || (writeback && !msfs)
         || (opts.contains_key("--dll") && !msfs)
         || (opts.contains_key("--frame-timing") && !hardware)
         || ((opts.contains_key("--profiles") || opts.contains_key("--dcs-saved-games")) && !(msfs || opts.contains_key("--dcs")))
         || (opts.contains_key("--dcs-saved-games") && !opts.contains_key("--dcs"))
     {
-        return Err(io::Error::other("select one provider and one device; writeback requires MSFS, frame timing requires hardware"));
+        return Err(io::Error::other("select one provider and one of --panel, --config or --desktop; panel requires --sixpack, writeback requires MSFS, frame timing requires hardware"));
     }
     let duration = opts.get("--duration").map(|s| seconds(s)).transpose()?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -265,7 +271,7 @@ fn execute(
     duration: Option<u64>,
 ) -> io::Result<serde_json::Value> {
     // Snapshot the selected catalog before opening simulator or device.
-    let catalog=profiles::load(opts)?;
+    let catalog = Arc::new(profiles::load(opts)?);
     #[cfg(all(windows, feature = "msfs"))]
     let _timer = simconnect_native::timing::TimerResolution::one_ms()?;
     let mut demo_index = 0;
@@ -287,6 +293,23 @@ fn execute(
     // Initial simulator connection still fails before touching the device.
     // Only an established session's explicit recovery hint permits retries.
     let provider = factory()?;
+    let options = runner::Options {
+        writeback: opts.contains_key("--writeback"),
+        multi: opts.contains_key("--sixpack"),
+        app_status: opts.contains_key("--app-status"),
+        diagnostics: opts.contains_key("--diagnostics"),
+        frame_timing: opts.contains_key("--frame-timing"),
+        hardware: opts.contains_key("--config") || opts.contains_key("--panel"),
+        duration,
+    };
+    if opts.contains_key("--panel") {
+        return panel::run(provider, catalog.clone(), session_id, options, panel::Environment {
+            discover: &mut config::candidates,
+            open: &panel::open_serial,
+            stop,
+            log,
+        }, &mut factory);
+    }
     let device: Box<dyn DeviceLink> = if let Some(path) = opts.get("--config") {
         let config = config::Configuration::load(Path::new(path))?;
         let port = config.resolve(&config::candidates()?)?;
@@ -299,24 +322,12 @@ fn execute(
             transport::DesktopWire::open(Path::new(&opts["--desktop"]))?,
         )?)
     };
-    let device: Box<dyn DeviceLink> = if !catalog.profiles.is_empty() || opts.contains_key("--profiles") {
-        if catalog.manual && catalog.profiles[0].bindings.is_none() {
-            Box::new(transport::ProfileDevice::new(device,catalog.profiles[0].clone())?)
-        } else {Box::new(transport::AircraftDevice::new(device,catalog.clone()))}
-    }else{device};
+    let device = transport::profiled_device(device, catalog.clone(), None)?;
     runner::run(
         provider,
         device,
         session_id,
-        runner::Options {
-            writeback: opts.contains_key("--writeback"),
-            multi: opts.contains_key("--sixpack"),
-            app_status: opts.contains_key("--app-status"),
-            diagnostics: opts.contains_key("--diagnostics"),
-            frame_timing: opts.contains_key("--frame-timing"),
-            hardware: opts.contains_key("--config"),
-            duration,
-        },
+        options,
         stop,
         log,
         &mut factory,

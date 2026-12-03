@@ -4,11 +4,40 @@ use std::{
     path::Path,
     process::{Child, ChildStdin, Command, Stdio},
     sync::mpsc::{self, Receiver},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
 const LIMIT: usize = 1024;
 const TIMEOUT: Duration = Duration::from_millis(200);
+
+type ProfileReporter = Box<dyn Fn(serde_json::Value)>;
+
+fn report_profile(reporter: &Option<ProfileReporter>, value: serde_json::Value) {
+    if let Some(report) = reporter {
+        report(value);
+    } else {
+        println!("PROFILE {value}");
+    }
+}
+
+pub fn profiled_device(
+    device: Box<dyn DeviceLink>,
+    catalog: Arc<aircraft_profiles::selection::Catalog>,
+    reporter: Option<ProfileReporter>,
+) -> io::Result<Box<dyn DeviceLink>> {
+    if !catalog.manual || !catalog.profiles.is_empty() {
+        if catalog.manual && catalog.profiles[0].bindings.is_none() {
+            let mut device = ProfileDevice::new(device, catalog.profiles[0].clone())?;
+            device.reporter = reporter;
+            return Ok(Box::new(device));
+        }
+        let mut device = AircraftDevice::new(device, catalog);
+        device.reporter = reporter;
+        return Ok(Box::new(device));
+    }
+    Ok(device)
+}
 
 fn apply_profile(
     device: &mut impl DeviceLink,
@@ -37,10 +66,14 @@ fn apply_profile(
 
 /// Sends one atomic configuration after each new T2 session handshake and
 /// before the session owner publishes telemetry or enables aircraft controls.
-pub struct ProfileDevice<D> { device:D, profile:aircraft_profiles::Profile }
+pub struct ProfileDevice<D> {
+    device: D,
+    profile: aircraft_profiles::Profile,
+    reporter: Option<ProfileReporter>,
+}
 impl<D:DeviceLink> ProfileDevice<D> {
     pub fn new(device:D,profile:aircraft_profiles::Profile)->io::Result<Self> {
-        profile.live()?;Ok(Self {device,profile})
+        profile.live()?;Ok(Self {device,profile,reporter:None})
     }
 }
 impl<D:DeviceLink> DeviceLink for ProfileDevice<D> {
@@ -54,7 +87,7 @@ impl<D:DeviceLink> DeviceLink for ProfileDevice<D> {
             let session=command.split_ascii_whitespace().last().and_then(|s|s.parse::<u64>().ok()).ok_or_else(||io::Error::other("Invalid session"))?;
             let profile=self.profile.live()?;
             apply_profile(&mut self.device, profile, session)?;
-            println!("PROFILE {}",serde_json::json!({"name":self.profile.name,"id":self.profile.profile_uuid,"revision":self.profile.revision,"session":session,"applied":true,"airspeed_max":profile.airspeed_max,"vsi_max":profile.vsi_max}));
+            report_profile(&self.reporter,serde_json::json!({"name":self.profile.name,"id":self.profile.profile_uuid,"revision":self.profile.revision,"session":session,"applied":true,"airspeed_max":profile.airspeed_max,"vsi_max":profile.vsi_max}));
         }
         Ok(response)
     }
@@ -68,12 +101,13 @@ pub trait Wire {
 /// Selects imported display profiles only after the provider identifies the
 /// aircraft, and applies them before publishing the first observation.
 pub struct AircraftDevice<D> {
-    device:D, catalog:aircraft_profiles::selection::Catalog,
+    device:D, catalog:Arc<aircraft_profiles::selection::Catalog>,
     session:Option<u64>, capabilities:String, identity:Option<String>,
+    reporter: Option<ProfileReporter>,
 }
 impl<D:DeviceLink> AircraftDevice<D> {
-    pub fn new(device:D,catalog:aircraft_profiles::selection::Catalog)->Self {
-        Self{device,catalog,session:None,capabilities:String::new(),identity:None}
+    pub fn new(device:D,catalog:impl Into<Arc<aircraft_profiles::selection::Catalog>>)->Self {
+        Self{device,catalog:catalog.into(),session:None,capabilities:String::new(),identity:None,reporter:None}
     }
 }
 impl<D:DeviceLink> DeviceLink for AircraftDevice<D> {
@@ -96,15 +130,15 @@ impl<D:DeviceLink> DeviceLink for AircraftDevice<D> {
                 if self.catalog.manual {
                     return Err(io::Error::other(format!("Profile '{}' requires G1 board support.",p.name)));
                 }
-                println!("PROFILE {}",serde_json::json!({"session":session,"aircraft":identity,"applied":false,"name":"Default gauges; firmware does not support G1 profile settings"}));
+                report_profile(&self.reporter,serde_json::json!({"session":session,"aircraft":identity,"applied":false,"name":"Default gauges; firmware does not support G1 profile settings"}));
                 self.identity=Some(identity.to_owned());
                 return Ok(true);
             }
             let profile=p.live()?;
             apply_profile(&mut self.device, profile, session)?;
-            println!("PROFILE {}",serde_json::json!({"name":p.name,"id":p.profile_uuid,"revision":p.revision,"session":session,"aircraft":identity,"applied":true,"airspeed_max":profile.airspeed_max,"vsi_max":profile.vsi_max}));
+            report_profile(&self.reporter,serde_json::json!({"name":p.name,"id":p.profile_uuid,"revision":p.revision,"session":session,"aircraft":identity,"applied":true,"airspeed_max":profile.airspeed_max,"vsi_max":profile.vsi_max}));
         }else {
-            println!("PROFILE {}",serde_json::json!({"session":session,"aircraft":identity,"applied":false,"name":"Default gauges; no matching aircraft profile"}));
+            report_profile(&self.reporter,serde_json::json!({"session":session,"aircraft":identity,"applied":false,"name":"Default gauges; no matching aircraft profile"}));
         }
         self.identity=Some(identity.to_owned());Ok(true)
     }
@@ -116,15 +150,20 @@ pub struct TextDevice<W: Wire> {
     negotiating: bool,
 }
 impl<W: Wire> TextDevice<W> {
-    /// Identify the board before enrolling it. Keep echo and the live source as-is.
-    pub fn probe(wire: W) -> io::Result<()> {
-        let mut device = Self {
+    fn new(wire: W) -> Self {
+        Self {
             wire,
             poisoned: false,
             restore_echo: false,
             negotiating: true,
-        };
-        let reply = device.request("protocol capabilities")?;
+        }
+    }
+    /// Identify the board before enrolling it. Keep echo and the live source as-is.
+    pub fn probe(wire: W) -> io::Result<()> {
+        Self::new(wire).require_t2()
+    }
+    fn require_t2(&mut self) -> io::Result<()> {
+        let reply = self.request("protocol capabilities")?;
         let supported = reply.strip_prefix("OK capabilities ").is_some_and(|fields| {
             fields.split_ascii_whitespace().any(|field| {
                 field.strip_prefix("protocols=").is_some_and(|protocols| protocols.split(',').any(|p| p == "T2"))
@@ -137,28 +176,30 @@ impl<W: Wire> TextDevice<W> {
         }
     }
     pub fn connect(wire: W) -> io::Result<Self> {
-        let mut device = Self {
-            wire,
-            poisoned: false,
-            restore_echo: false,
-            negotiating: true,
-        };
-        match device.request("echo status")?.as_str() {
+        Self::new(wire).negotiate_echo()
+    }
+    pub fn connect_verified(wire: W) -> io::Result<Self> {
+        let mut device = Self::new(wire);
+        device.require_t2()?;
+        device.negotiate_echo()
+    }
+    fn negotiate_echo(mut self) -> io::Result<Self> {
+        match self.request("echo status")?.as_str() {
             "OK echo=on" => {
-                device.restore_echo = true;
-                if device.request("echo off")? != "OK echo=off" {
-                    device.poisoned = true;
+                self.restore_echo = true;
+                if self.request("echo off")? != "OK echo=off" {
+                    self.poisoned = true;
                     return Err(io::Error::other("echo negotiation failed"));
                 }
             }
             "OK echo=off" => (),
             _ => {
-                device.poisoned = true;
+                self.poisoned = true;
                 return Err(io::Error::other("unsupported device protocol"));
             }
         }
-        device.negotiating = false;
-        Ok(device)
+        self.negotiating = false;
+        Ok(self)
     }
     fn transact(&mut self, command: &str) -> io::Result<String> {
         if self.poisoned {

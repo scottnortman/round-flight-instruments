@@ -96,7 +96,7 @@ impl Panel {
         for (label, id, y) in [
             ("Simulator", SIMULATOR, 130),
             ("Aircraft", AIRCRAFT, 163),
-            ("Gauge", GAUGE, 196),
+            ("Gauges", GAUGE, 196),
             ("Profile", PROFILE, 229),
         ] {
             panel.control("STATIC", label, 0, (24, y, 94, 24), SS_NOPREFIX);
@@ -218,7 +218,7 @@ impl Panel {
         self.set(HINT, overview.hint);
         self.set(SIMULATOR, overview.simulator);
         self.set(AIRCRAFT, overview.aircraft.as_deref().unwrap_or("—"));
-        self.set(GAUGE, overview.gauge);
+        self.set(GAUGE, &overview.gauge);
         self.set(PROFILE, &overview.profile);
         let label = match overview.action {
             Some(SetupAction::Resume) => "Resume connection",

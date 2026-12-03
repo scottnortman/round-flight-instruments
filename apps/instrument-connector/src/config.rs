@@ -14,10 +14,32 @@ pub struct Configuration {
     pub usb_pid: u16,
     pub usb_serial: String,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub port: String,
     pub serial: Option<String>,
+}
+
+/// Only an unambiguous, bounded USB identity can own a port in panel mode.
+pub fn panel_candidates(mut ports: Vec<Candidate>) -> Vec<Candidate> {
+    use std::collections::BTreeMap;
+    let mut by_serial = BTreeMap::new();
+    let mut by_port = BTreeMap::new();
+    for item in &ports {
+        if let Some(serial) = &item.serial {
+            *by_serial.entry(serial.clone()).or_insert(0) += 1;
+        }
+        *by_port.entry(item.port.to_ascii_uppercase()).or_insert(0) += 1;
+    }
+    ports.retain(|item| {
+        item.serial.as_ref().is_some_and(|serial| {
+            !serial.is_empty() && serial.len() <= 128
+                && serial.bytes().all(|b| b.is_ascii_graphic())
+                && by_serial[serial] == 1
+        }) && by_port[&item.port.to_ascii_uppercase()] == 1
+    });
+    ports.sort_by(|a, b| a.serial.cmp(&b.serial));
+    ports
 }
 pub fn candidates() -> io::Result<Vec<Candidate>> {
     Ok(serialport::available_ports()

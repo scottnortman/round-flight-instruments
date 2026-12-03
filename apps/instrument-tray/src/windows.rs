@@ -148,15 +148,16 @@ unsafe fn menu_items(menu: HMENU, items: &[(usize, &str, bool)]) {
         AppendMenuW(menu, MF_STRING | if checked { MF_CHECKED } else { 0 }, id, wide(label).as_ptr());
     }
 }
-unsafe fn gauge_items(menu: HMENU, choices: &[(String, String)]) {
+unsafe fn gauge_items(menu: HMENU, choices: &[(String, String)], all_gauges: bool) {
     if menu.is_null() {
         return;
     }
+    menu_items(menu, &[(16, "All connected gauges", all_gauges)]);
     if choices.is_empty() {
         AppendMenuW(menu, MF_STRING | MF_GRAYED, 99, wide("No gauge connected").as_ptr());
     }
     for (index, (port, serial)) in choices.iter().take(32).enumerate() {
-        menu_items(menu, &[(100 + index, &format!("{port} ({serial})"), false)]);
+        menu_items(menu, &[(100 + index, &format!("Only {port} ({serial})"), false)]);
     }
 }
 
@@ -164,7 +165,7 @@ pub(crate) unsafe fn choose_gauge(tray: HWND, owner: HWND, anchor: HWND) {
     let choices = Supervisor::devices().unwrap_or_default();
     let menu = CreatePopupMenu();
     if !menu.is_null() {
-        gauge_items(menu, &choices);
+        gauge_items(menu, &choices, with_supervisor(|s| !s.settings.single_gauge));
         let selected = track_menu(menu, owner, anchor);
         command(tray, owner, selected, &choices);
     }
@@ -173,8 +174,9 @@ pub(crate) unsafe fn choose_gauge(tray: HWND, owner: HWND, anchor: HWND) {
 pub(crate) unsafe fn menu(tray: HWND, owner: HWND, anchor: HWND) {
     // Never retain a RefCell borrow across a modal Win32 call: its nested
     // message loop must keep servicing the supervisor's recovery timer.
-    let (connect, writeback, source, automatic) = with_supervisor(|s| (
+    let (connect, writeback, source, automatic, all_gauges) = with_supervisor(|s| (
         s.settings.connect, s.settings.writeback, s.settings.source, s.settings.detect_simulator,
+        !s.settings.single_gauge,
     ));
     let menu = CreatePopupMenu();
     if menu.is_null() {
@@ -202,7 +204,7 @@ pub(crate) unsafe fn menu(tray: HWND, owner: HWND, anchor: HWND) {
     }
     let choices = Supervisor::devices().unwrap_or_default();
     if !settings.is_null() {
-        gauge_items(submenu(settings, "Gauge"), &choices);
+        gauge_items(submenu(settings, "Gauges"), &choices, all_gauges);
     }
     menu_items(submenu(menu, "Diagnostics"), &[
         (15, "Connection details…", false),
@@ -310,11 +312,13 @@ pub(crate) unsafe fn command(tray: HWND, hwnd: HWND, selected: u32, choices: &[(
             ShellExecuteW(hwnd,wide("open").as_ptr(),wide(&path.to_string_lossy()).as_ptr(),null(),null(),SW_SHOWNORMAL);
             Ok(())
         }
+        16 => with_supervisor(Supervisor::select_all_gauges),
         n if (100..132).contains(&n) => {
             if let Some((_, serial)) = choices.get((n - 100) as usize) {
-                with_supervisor(|s| s.select_device(serial));
+                with_supervisor(|s| s.select_device(serial))
+            } else {
+                Ok(())
             }
-            Ok(())
         }
         _ => Ok(()),
     };
