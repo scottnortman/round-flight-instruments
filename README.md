@@ -2,10 +2,10 @@
 
 Round Flight Instruments turns a **Waveshare ESP32-S3-Touch-LCD-2.8C (SKU 29086)** into a USB
 instrument for **Microsoft Flight Simulator 2020** or **DCS World**. The 480 × 480 touchscreen
-shows one face at a time. With Test.26, one Windows tray app can drive up to **16 gauges** from the
+shows one face at a time. With v0.3.1, one Windows tray app can drive up to **16 gauges** from the
 same simulator session, so six displays can form a full six-pack.
 
-**[Download the public v0.3.0 installer and firmware](https://github.com/scottnortman/round-flight-instruments/releases/tag/v0.3.0)** · [v0.3.0 installation instructions](docs/releases/v0.3.0.md#installation) · [Test.26 source](https://github.com/scottnortman/round-flight-instruments/tree/v0.3.1-test.26)
+**[Download v0.3.1 for Windows][release]** · [Setup instructions](#install-on-the-simulator-pc) · [Release history](https://github.com/scottnortman/round-flight-instruments/releases)
 
 **For simulators and bench use only.**
 
@@ -21,25 +21,23 @@ same simulator session, so six displays can form a full six-pack.
 | :---: | :---: |
 | <img src="docs/images/test26/combined.png" width="240" alt="Combined flight panel with an artificial horizon and five instrument readouts"> | <img src="docs/images/test26/debug.png" width="240" alt="Telemetry debug screen with values, sample ages and validity"> |
 
-*The Test.26 renderer produced these 480 × 480 previews from simulated readings. Instrument
+*The v0.3.1 renderer produced these 480 × 480 previews from simulated readings. Instrument
 lettering by Leonardo Di Lena / MS33558C.*
 
 ## Install on the simulator PC
 
-- **Public release.** Download the **v0.3.0** installer, complete firmware bundle, and
-  `SHA256SUMS.txt` from the release page. Windows shows the installer as `0.2.0-test.20`. Follow
-  the [v0.3.0 installation guide](docs/releases/v0.3.0.md#installation) for that build's tray menus.
-- **Test.26.** The multi-gauge setup below applies to `0.3.1-test.26`. GitHub has the
-  [tagged source](https://github.com/scottnortman/round-flight-instruments/tree/v0.3.1-test.26). If
-  you already have the test bundle, use `round-instruments-0.3.1-test.26-setup.exe` and its bundled
-  setup and firmware instructions. [Test.26 setup and acceptance checklist](docs/HOST-TEST-26.md).
+1. Get the **Windows installer** from the [v0.3.1 release][release]. For a gauge that needs a
+   firmware update, get the **Windows installer and Waveshare firmware bundle** instead. Compare
+   the download's SHA-256 with `SHA256SUMS.txt` on the release page.
+2. Close the simulator, exit any running Round Instruments tray app, and run the installer over
+   your existing installation. It includes the SimConnect runtime for MSFS 2020. Windows retains
+   the `0.3.1-test.26` build label and `0.3.1.26` installer version from the verified package.
+3. To update a gauge's firmware, extract the complete bundle and follow its `FLASH-INSTRUCTIONS.md`.
+   The Test.25 VSI centerline firmware also works with this host.
 
-Close the simulator, exit any running Round Instruments tray app, and run the installer over the
-existing installation. It includes the SimConnect runtime for MSFS 2020. For a gauge that needs a
-firmware update, extract the complete matching bundle and follow its `FLASH-INSTRUCTIONS.md`.
-Test.26 also works with the Test.25 VSI centerline firmware.
+[release]: https://github.com/scottnortman/round-flight-instruments/releases/tag/v0.3.1
 
-## Connect and fly with Test.26
+## Connect and fly
 
 1. **Connect the gauges.** Use a data cable from each gauge's **UART USB** port. Use a powered USB
    hub for several gauges. Close any serial terminal or other connector using the ports. The default
@@ -85,8 +83,8 @@ for an override, or **Use defaults** for standard scales. Check **Profile** in t
   its export bindings. The **DEBUG** face shows which readings are arriving, their age, and their
   validity. [DEBUG guide](docs/DEBUG.md).
 
-Test.26 has passed a live single-gauge check and a multi-gauge fixture test. The physical six-gauge
-cockpit check is pending. [Six-gauge test checklist](docs/HOST-TEST-26.md).
+The release passed a live single-gauge check and a multi-gauge fixture test. The physical
+six-gauge cockpit check is pending. [Six-gauge test checklist](docs/HOST-TEST-26.md).
 
 ## Touch controls and standalone use
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.3.1] - 2026-12-11
+
+- Connect up to 16 USB gauges to one MSFS 2020 or DCS World session. Each gauge
+  remembers its face, receives the active aircraft profile, and can reconnect
+  independently. The tray reports live gauge counts and per-gauge status.
+- Detect the running simulator, guide first-time DCS export setup, and let
+  users browse installed aircraft and their gauge settings from the tray.
+- Refine gauge captions, needle layering, and the VSI's UP and DN labels.
+  Update the DCS F-5E Tiger II and F-4E Phantom II slip-ball mappings.
+- Distribute the verified Test.26 installer and Test.25 VSI centerline firmware.
+  Live single-gauge and multi-gauge fixture tests passed. The physical six-gauge
+  cockpit test is pending.
+
 ## [0.3.1-test.26] - 2026-11-29 (local test build)
 
 - Drive up to 16 USB gauges from one MSFS or DCS connection. Each gauge
