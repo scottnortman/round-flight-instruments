@@ -1,255 +1,120 @@
 # Round Flight Instruments
 
-**v0.3.0** adds read-only DCS World support and automatic aircraft profiles
-alongside MSFS 2020. The Windows app retains the tested **0.2.0-test.20** build
-identifier. See the [release notes and installation guide](docs/releases/v0.3.0.md).
+Round Flight Instruments turns a **Waveshare ESP32-S3-Touch-LCD-2.8C (SKU 29086)** into a USB
+instrument for **Microsoft Flight Simulator 2020** or **DCS World**. The 480 × 480 touchscreen
+shows one face at a time. With Test.26, one Windows tray app can drive up to **16 gauges** from the
+same simulator session, so six displays can form a full six-pack.
 
-The tray detects the aircraft in use, selects a matching gauge profile, and
-shows the board's confirmation in **Status**. You can scan installed aircraft
-and manage saved profiles in **Aircraft profiles**. See
-[aircraft profiles](docs/AIRCRAFT-PROFILE-BINDINGS.md).
+**[Download the public v0.3.0 installer and firmware](https://github.com/scottnortman/round-flight-instruments/releases/tag/v0.3.0)** · [v0.3.0 installation instructions](docs/releases/v0.3.0.md#installation) · [Test.26 source](https://github.com/scottnortman/round-flight-instruments/tree/v0.3.1-test.26)
 
-The menu includes **CALIBRATE**: guided upright LEVEL and FULL
-24-pose IMU calibration, explicit review/save, persistent coefficients, and
-calibrated six-axis Madgwick fusion. Hold center for one second, release, then
-tap CALIBRATE. Read the [calibration and validation instructions](docs/IMU-CALIBRATION.md)
-before collecting a level reference. Independent physical/dynamic IMU accuracy
-remains unqualified.
+**For simulators and bench use only.**
 
-The firmware includes a seventh **COMBINED** flight-panel screen and a
-tap-to-hide numeric altitude window with a permanent white outline. See
-[controls and layout](docs/CONSOLIDATED.md) and
-[verification](verification/CONSOLIDATED.md).
+## Gauge faces
 
-Every screen also has a **DEMO** menu button: automatic motion with IMU tilt
-where useful. Tap it again to return to normal data. See [demo controls](docs/DEMO.md).
+| Airspeed | Attitude | Altimeter |
+| :---: | :---: | :---: |
+| <img src="docs/images/test26/airspeed.png" width="240" alt="Indicated airspeed dial with colored speed bands"> | <img src="docs/images/test26/attitude.png" width="240" alt="Artificial horizon in a climbing right bank"> | <img src="docs/images/test26/altimeter.png" width="240" alt="Three-pointer altimeter with a numeric altitude readout and pressure window"> |
+| **Turn Coordinator** | **Magnetic Heading** | **Vertical Speed (VSI)** |
+| <img src="docs/images/test26/turn-coordinator.png" width="240" alt="Turn coordinator with a right turn and an offset slip ball"> | <img src="docs/images/test26/heading.png" width="240" alt="Rotating magnetic heading card indicating east"> | <img src="docs/images/test26/vertical-speed.png" width="240" alt="Vertical speed dial indicating a climb, with UP and DN beside the zero tick"> |
 
-The native Windows editor saves aircraft
-profiles and previews all eight faces. Test.13 delivers the manually selected
-profile to the connected board. See [profile editor usage](docs/PROFILE-EDITOR.md).
+| Combined | DEBUG |
+| :---: | :---: |
+| <img src="docs/images/test26/combined.png" width="240" alt="Combined flight panel with an artificial horizon and five instrument readouts"> | <img src="docs/images/test26/debug.png" width="240" alt="Telemetry debug screen with values, sample ages and validity"> |
 
-The board remembers its selected gauge
-and stores a persistent UUID. Hold center, release, then tap **INFO** for the
-firmware revision and UUID. See [device settings, CLI and aircraft-profile
-design](docs/DEVICE-SETTINGS.md).
+*The Test.26 renderer produced these 480 × 480 previews from simulated readings. Instrument
+lettering by Leonardo Di Lena / MS33558C.*
 
-The **three-miss display hold** retains the accepted interruption policy:
-brief late frames retain the last reading; the fourth consecutive miss blanks.
-See [policy and CLI](docs/DISPLAY-HOLD.md) and [verification](verification/DISPLAY-HOLD.md).
+## Install on the simulator PC
 
-The **v0.2.0-rc.8** six-pack foundation implements all six faces: Airspeed,
-Attitude, Altimeter, Magnetic Heading, Turn Coordinator and Vertical Speed.
-The user reported all tests working on November 4, 2026. See the
-[six-pack guide](docs/SIX-PACK.md), [verification](verification/SIX-PACK.md)
-and [flash/RAM budget](docs/MEMORY-BUDGET.md).
+- **Public release.** Download the **v0.3.0** installer, complete firmware bundle, and
+  `SHA256SUMS.txt` from the release page. Windows shows the installer as `0.2.0-test.20`. Follow
+  the [v0.3.0 installation guide](docs/releases/v0.3.0.md#installation) for that build's tray menus.
+- **Test.26.** The multi-gauge setup below applies to `0.3.1-test.26`. GitHub has the
+  [tagged source](https://github.com/scottnortman/round-flight-instruments/tree/v0.3.1-test.26). If
+  you already have the test bundle, use `round-instruments-0.3.1-test.26-setup.exe` and its bundled
+  setup and firmware instructions. [Test.26 setup and acceptance checklist](docs/HOST-TEST-26.md).
 
-Download **[v0.3.0](https://github.com/scottnortman/round-flight-instruments/releases/tag/v0.3.0)** for the
-Windows installer and board firmware with six standard faces, Combined and DEBUG.
-The rc.8 rapid local CLI-switching deadline limit is recorded in the
-[baseline verification](verification/SIX-PACK.md#open-inherited-limit-aggressive-local-cli-switching);
-rc.9 includes the bounded-hold fix above.
+Close the simulator, exit any running Round Instruments tray app, and run the installer over the
+existing installation. It includes the SimConnect runtime for MSFS 2020. For a gauge that needs a
+firmware update, extract the complete matching bundle and follow its `FLASH-INSTRUCTIONS.md`.
+Test.26 also works with the Test.25 VSI centerline firmware.
 
-The native Windows tray connector starts at sign-in, reconnects automatically,
-and transports all-six instrument data. Background gauges are read-only; only
-explicit active-gauge actions can write aircraft controls. See
-[host installation](docs/WINDOWS-DRIVER-SETUP.md) and
-[architecture/status](docs/WINDOWS-DRIVER.md).
+## Connect and fly with Test.26
 
-MSFS 2020 works in the user-tested configuration; MSFS 2024 and other aircraft
-remain unqualified. The installer is unsigned and includes the
-unmodified Microsoft SimConnect runtime with its separate license and notices.
+1. **Connect the gauges.** Use a data cable from each gauge's **UART USB** port. Use a powered USB
+   hub for several gauges. Close any serial terminal or other connector using the ports. The default
+   is **Options → Settings → Gauges → All connected gauges**. To use one specific unit, select its
+   port from the same menu.
+2. **Open Round Instruments.** Click its icon by the Windows clock or open it from **Start**. The
+   main window shows **Simulator**, **Aircraft**, **Gauges**, and **Profile**.
+   **Options → Settings → Simulator → Automatic** is the default. That menu also lets you choose
+   **MSFS 2020** or **DCS World** directly.
+3. **Set up DCS export on first use.** If prompted, close DCS to let Round Instruments finish the
+   setup. If it asks you to **Choose DCS folder**, select the DCS folder under **Saved Games** that
+   contains `Config` and `Logs`. You can also open **Options → Settings → Set up DCS export**. The
+   export setup preserves existing integrations.
+4. **Choose a face on each unit.** Hold the dial center for one second, release, and tap a face. The
+   unit remembers its selection. For live readings, open the menu and turn **DEMO** off if its
+   caption is visible.
+5. **Enter an active cockpit.** The window should say **Gauges live**, with a count such as
+   **6 of 6 live** for a six-pack. Check the displayed aircraft and profile.
+   **Options → Diagnostics → Connection details** shows the port, instrument, and profile status for
+   each gauge. Use **Export diagnostics** in the same menu if a gauge fails to connect or
+   acknowledge a profile.
 
-A Rust instrument-display prototype for the **Waveshare ESP32-S3-Touch-LCD-2.8C
-(SKU 29086, 480 x 480, 16 MiB flash)**. The release provides a simulated
-three-pointer altimeter, touch barometer adjustment, a text CLI and a smooth
-0-to-10,000 ft demonstration, a standalone attitude renderer and touch gauge selection.
-All six standard faces, Combined and DEBUG are included. MSFS 2020 input and optional two-way barometer
-control are bench-tested on the Just Flight Piper Warrior. See the
-[MSFS setup guide](docs/MSFS-TWO-WAY-TEST.md).
+Closing the window with **X** keeps the connection running in the tray. Use
+**Options → Pause connection** to pause it, **Resume connection** to reconnect, or **Exit** to stop
+the app. **Settings → Start with Windows** controls startup at sign-in.
 
-**Bench/simulation use only. Not validated or certified for flight.** The onboard
-IMU supports diagnostics, uncalibrated accelerometer tilt and calibrated six-axis
-attitude bench testing. It is not an aircraft attitude reference.
+### Aircraft profiles
 
-![Rust altimeter preview](docs/images/altimeter-480.png)
+Open **Aircraft profiles** from the main window to browse installed aircraft and see their airspeed
+and VSI ranges. Choose **Edit profiles** to adjust and preview a profile. **Refresh list** scans
+known installations and **Scan folder** scans a folder you choose. Use
+**Match aircraft automatically** to follow the aircraft in the simulator, **Use selected profile**
+for an override, or **Use defaults** for standard scales. Check **Profile** in the main window and
+**Connection details** for confirmation.
+[Aircraft matching and profile format](docs/AIRCRAFT-PROFILE-BINDINGS.md).
 
-*Software-rendered preview. Instrument lettering: Leonardo Di Lena / MS33558C.*
+### MSFS and DCS controls
 
-## Get it running on your Waveshare
+- **MSFS 2020** supports optional barometer writeback from the active Altimeter or Combined face.
+  Choose **Options → Settings → MSFS read-only** to disable it. When writeback is enabled, **Apply**
+  sends the draft to MSFS and the gauges follow the simulator's confirmed setting.
+- **DCS World** connections are read-only. Available instrument readings depend on the aircraft and
+  its export bindings. The **DEBUG** face shows which readings are arriving, their age, and their
+  validity. [DEBUG guide](docs/DEBUG.md).
 
-Download the Windows installer, firmware bundle and checksums from the
-**[v0.3.0 release](https://github.com/scottnortman/round-flight-instruments/releases/tag/v0.3.0)**,
-then follow the **[release installation guide](docs/releases/v0.3.0.md#installation)**.
+Test.26 has passed a live single-gauge check and a multi-gauge fixture test. The physical six-gauge
+cockpit check is pending. [Six-gauge test checklist](docs/HOST-TEST-26.md).
 
-Use the board's **UART USB** connector. The Windows installer upgrades the tray
-and connector in place on the PC running MSFS 2020 or DCS. Use Python for
-firmware flashing if you need the included board update.
+## Touch controls and standalone use
 
-For standalone use, open the CLI at **921600 / 8N1 / no flow control**, local echo
-off, and enter `sim preset level`, then `sim takeoff 60`. Hold the center for
-1 second, release, then select a face, or run `sim attitude 60` / `sim turn 60`. Hold the
-pressure window for 0.25 seconds to edit it. Boot output uses 115200; an initial
-red X means no data has been supplied yet. Close the terminal before using MSFS.
+| Gauge menu | Barometer editor |
+| :---: | :---: |
+| <img src="docs/images/test26/gauge-menu.png" width="240" alt="Touch menu showing eight faces plus Calibrate, Demo, Info, and Cancel"> | <img src="docs/images/test26/barometer-editor.png" width="240" alt="Barometer editor with minus, 29.92, plus, Cancel, and Apply buttons"> |
 
-## Gauge selection and attitude demonstration
+- **Barometer.** Hold the Altimeter pressure window for about **0.25 seconds**, then release. On
+  **Combined**, tap **QNH**. Use **−/+** for 0.01 inHg steps, **29.92** to reset the draft, and
+  **Apply** to commit. **Cancel** discards the draft. Pressure editing is available in local
+  simulation or with MSFS writeback enabled and valid data.
+  [Barometer touch controls](docs/TOUCH.md).
+- **Altimeter readout.** Tap the outlined numeric altitude window to hide or show its digits.
+  [Combined and altimeter controls](docs/CONSOLIDATED.md).
+- **DEMO.** Open the gauge menu and tap **DEMO** to exercise the faces without a simulator. Tap it
+  again to return to normal readings. [Demo controls](docs/DEMO.md).
+- **INFO and CALIBRATE.** Use **INFO** to find the firmware revision and device UUID. **CALIBRATE**
+  opens the onboard IMU's LEVEL and FULL 24 routines for bench use.
+  [Device info](docs/DEVICE-SETTINGS.md) · [IMU calibration](docs/IMU-CALIBRATION.md).
 
-Hold the dial center for **1 second**, release,
-then tap a gauge to select it. All eight screens are enabled
-with local simulation or the tray app's T2 stream. Source-incompatible
-choices remain disabled. Active
-buttons turn blue and chirp. Set the volatile hold with `touch menu hold 1000`.
-See [touch gauge menu and current MSFS limits](docs/GAUGE-MENU.md).
+For serial bench use, exit the tray and open the board's UART at
+**921600 baud, 8N1, no flow control**, with local echo off. Try `source sim`, `sim preset level`,
+and `sim takeoff 60`. Close the terminal before restarting the tray. [CLI reference](docs/CLI.md).
 
-The standalone attitude face follows the phone prototype. For a local motion
-exercise after building/flashing the current source:
+## Explore the project
 
-```text
-source sim
-sim preset level
-instrument attitude
-display on
-sim attitude 60
-```
+- [Run the interactive browser gauges or the Rust desktop simulator](docs/GETTING-STARTED.md)
+- [Display architecture and firmware development](docs/DISPLAY.md)
+- [License](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.md)
 
-Use `sim set pitch_deg 10` or `sim set roll_deg 30` for manual poses and
-`instrument altimeter` to return. See the [attitude guide](docs/ATTITUDE.md)
-and [verification record](verification/ATTITUDE.md). For handheld debugging,
-`source imu` selects onboard attitude with an **IMU BENCH** label; hold the
-screen upright facing you. Accepted calibration enables guarded six-axis Madgwick
-fusion; otherwise the 15-sample accelerometer tilt fallback is used. See
-[calibration and limits](docs/IMU-CALIBRATION.md) and
-[IMU bench controls](docs/IMU-ATTITUDE.md).
-The 15-sample IMU motion and adjusted 30/60 bank labels were visually accepted.
-See the [IMU checkpoint and verification](verification/IMU-ATTITUDE.md).
-The legacy T1 profile transports Altimeter only. The installed tray app uses
-T2 for all six faces and permits live gauge selection without restarting.
-
-## Control the gauge
-
-Hold the Kollsman pressure window for **0.25 seconds**; it turns blue while pressed.
-Release, then use **-/+** for 0.01 inHg steps or **29.92** to reset the draft.
-**Apply** changes the barometric offset; **Cancel** or 30 seconds of inactivity
-leaves the active value unchanged. On Combined, tap/release its outlined QNH
-button for the same editor. Read-only, DEMO and calibration block aircraft edits.
-[Touch details](docs/TOUCH.md).
-
-Popup buttons also turn blue while pressed. A short chirp acknowledges each new
-active-control press; use `touch sound off` to mute or `touch sound on` to re-enable it.
-
-| CLI command | Result |
-| --- | --- |
-| `help` / `status` | Commands and current data/validity |
-| `sim set pressure_altitude_ft 8500` | Hold a manual simulated altitude |
-| `sim takeoff 60` / `sim takeoff stop` | Start/stop the climb demonstration |
-| `sim airspeed 60` / `sim heading 60` / `sim vsi 60` | Demonstrate the scalar gauges |
-| `baro 30.01` | Change the indicated-altitude offset |
-| `touch status` / `touch hold 250` | Touch diagnostics / hold time in milliseconds |
-| `touch sound on` / `touch sound off` / `touch sound status` | Active-control chirp controls and diagnostics |
-| `display stats` | Last rendering measurement; the climb records this automatically |
-| `imu on`, `imu read`, `imu off` | Sensor acquisition/diagnostics; does not change the selected source |
-| `source imu` / `source sim` | Select upright IMU attitude bench mode / return to simulation |
-
-The source checkout's Python client provides line editing:
-`python scripts/cli.py --port COM5`. Type `exit` to
-release the port. See the [complete CLI reference](docs/CLI.md).
-
-## Run the PC simulations
-
-Clone this repository and run these commands from its root:
-
-```powershell
-git clone https://github.com/scottnortman/round-flight-instruments.git
-cd round-flight-instruments
-git checkout v0.2.0
-```
-
-**Interactive browser gauges** (Node.js and Python):
-
-```powershell
-Push-Location apps/browser-sim
-npm run check
-npm run build
-Pop-Location
-python -m http.server 8000 --bind 127.0.0.1 --directory apps/browser-sim/dist
-```
-
-Open <http://127.0.0.1:8000>. This is a separate JavaScript visual reference with
-multiple gauges and manual/demo controls; it does not connect to the board.
-
-**Shared Rust simulation** (Rust/Cargo and Python):
-
-```powershell
-cargo build -p desktop-cli --locked
-python scripts/cli.py
-cargo run -p instrument-ui --example snapshots --locked
-```
-
-The desktop CLI uses the board's validation and command logic. It is text-only;
-the snapshot example writes 30 still PPM images to `output/gauge/` using the
-actual Rust renderer. [Detailed PC setup](docs/GETTING-STARTED.md).
-
-## Development, verification and limits
-
-**MSFS integration:** the installed native Rust tray connector transports all
-six instruments, enrolls the board by USB identity and recovers automatically
-from simulator, aircraft and USB changes. Its isolated SimConnect worker can be
-replaced without restarting the app. Simulator readings remain authoritative;
-only explicit Apply actions on Altimeter or Combined can write the barometer.
-Background gauges stay read-only. The [DCS exporter](docs/DCS-INTEGRATION.md)
-provides local read-only telemetry and selects profiles by live aircraft identity.
-See the [cockpit check](docs/HOST-TEST-20.md) for the released build.
-
-Use the [Windows host setup guide](docs/WINDOWS-DRIVER-SETUP.md) and
-[six-pack test checklist](docs/SIX-PACK.md). The older Python bridge and its
-manual restart instructions are historical; a terminal or Python script is not
-needed for ordinary installed use. Keep optional diagnostic queries off during
-normal operation to avoid their timing impact.
-
-Portable Rust crates separate instrument state, protocol, touch gestures,
-rendering and sensor drivers from ESP-IDF board support. One state owner applies
-validated commands; input freshness, display supervision and watchdogs remain
-independent of rendering. See [architecture](docs/DISPLAY.md) and
-[control contracts](docs/BASELINE.md).
-
-- **297 Rust workspace/all-target tests** with the MSFS feature, strict Clippy,
-  and **20 Python integration tests** pass for this release. All-six local
-  motion runs measure 32.33-32.41 completed FPS; continuous text telemetry
-  measures 30.80-32.33 FPS. The native MSFS-path timing/load tests also pass;
-  [results and open limits](verification/SIX-PACK.md) distinguish the workloads.
-- Profiles support manual live selection; automatic aircraft matching,
-  multi-device host management, an encoder, faster
-  communications and DCS writeback remain future work. Test.14 provides DCS
-  read-only telemetry and manually selected display profiles; live Hornet
-  mappings still need simulator-PC comparison.
-- The high stationary gyro offset remains a hardware warning. Saved calibration
-  corrects measured bias for bench fusion; independent FULL-24/dynamic accuracy,
-  absolute yaw and gyro scale remain unqualified. [IMU limits](docs/IMU-CALIBRATION.md).
-- Building firmware uses a separate Cargo workspace and ESP-IDF 5.5.5. The
-  development scripts contain workstation paths and guard the original board;
-  new owners should use the prebuilt install route or follow
-  [hardware development setup](docs/GETTING-STARTED.md#hardware-development).
-
-```powershell
-cargo test --workspace --all-targets --features instrument-connector/msfs --locked
-cargo clippy --workspace --all-targets --features instrument-connector/msfs --locked -- -D warnings
-```
-
-This README is the canonical release overview. Detailed setup, contracts and
-dated evidence live in `docs/` and `verification/`. Older handoff notes are
-historical. [Checkpoint notes](docs/releases/v0.2.0-rc.1.md) and
-[standalone release notes](docs/releases/v0.1.1.md).
-
-## License and AI assistance
-
-Original code and documentation: **[Apache-2.0](LICENSE)**. Third-party assets
-retain their own terms, including the instrument font; see [NOTICE](NOTICE) and
-[third-party notices](THIRD-PARTY-NOTICES.md).
-
-Developed with **OpenAI ChatGPT and Codex**, under Scott Nortman's direction,
-with automated checks and physical bench testing. AI assistance is not a
-correctness or flight-safety guarantee.
-
-The release includes an eighth [DEBUG telemetry screen](docs/DEBUG.md),
-ASCII-only Windows profile editor titles, and a verified 1,000 ms menu hold.
-See [MSFS test instructions](docs/MSFS-TEST-13.md). The ten existing T2 quantities
-are unchanged; DEBUG displays the received values, age and validity.
+Developed with OpenAI ChatGPT and Codex under Scott Nortman's direction.
