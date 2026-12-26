@@ -639,9 +639,7 @@ pub fn draw<T: Target>(target: &mut T, s: Snapshot) {
 fn draw_background<T: Target>(target: &mut T, s: Snapshot) {
     let (w, h) = target.size();
     for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            target.pixel(x, y, 0);
-        }
+        target.span(y, 0, w as i32, 0);
     }
     let mut c = Canvas::new(target);
     c.circle(240., 240., 238., rgb(70, 82, 93));
@@ -1056,9 +1054,7 @@ fn draw_editor<T: Target>(
 pub fn test_pattern<T: Target>(target: &mut T) {
     let (w, h) = target.size();
     for y in 0..h as i32 {
-        for x in 0..w as i32 {
-            target.pixel(x, y, 0);
-        }
+        target.span(y, 0, w as i32, 0);
     }
     let mut c = Canvas::new(target);
     c.circle(240., 240., 228., rgb(35, 35, 35));

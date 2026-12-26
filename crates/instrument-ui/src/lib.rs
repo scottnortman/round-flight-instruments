@@ -19,6 +19,7 @@ pub mod raster;
 pub mod render;
 pub mod turn;
 pub mod heading;
+pub mod indexed;
 pub mod vsi;
 mod dial;
 #[cfg(test)]

@@ -1,0 +1,18 @@
+[package]
+name = "rp2350-render-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+instrument-core = { path = "../../crates/instrument-core" }
+instrument-ui = { path = "../../crates/instrument-ui" }
+libm = "=0.2.16"
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
